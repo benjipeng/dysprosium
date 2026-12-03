@@ -77,3 +77,55 @@ jobs:
           | **SDK** | \`iphoneos${SDK_VERSION}\` (\`arm64\`) |
           | **Toolchain** | Xcode \`${XCODE_VERSION}\` (\`${XCODE_BUILD}\`) |
           EOF
+
+  test-and-verify-macos-catalyst:
+    name: Test & Verify Release Build (Mac Catalyst 27.2)
+    runs-on: xcode-27
+    timeout-minutes: 35
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Xcode 27.2 & Cache
+        id: xcode
+        uses: ./.github/actions/setup-xcode
+        with:
+          cache-prefix: dysprosium-ci-maccatalyst
+          derived-data-path: DerivedData-MacCatalyst
+
+      - name: Run DysprosiumTests (Mac Catalyst)
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset SDKROOT
+          xcodebuild \
+            -project Dysprosium.xcodeproj \
+            -scheme Dysprosium \
+            -configuration Debug \
+            -destination 'platform=macOS,variant=Mac Catalyst' \
+            -derivedDataPath DerivedData-MacCatalyst \
+            CODE_SIGN_IDENTITY="-" \
+            test
+
+      - name: Build & Verify Release Mac Catalyst Bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          DERIVED_DATA_PATH="$PWD/DerivedData-MacCatalyst" \
+            zsh scripts/build_macos_catalyst.sh --sign-identity "-"
+
+      - name: Write Mac Catalyst CI Summary
+        if: success()
+        env:
+          XCODE_VERSION: ${{ steps.xcode.outputs.version }}
+          XCODE_BUILD: ${{ steps.xcode.outputs.build }}
+        run: |
+          cat <<EOF >> "$GITHUB_STEP_SUMMARY"
+          ## CI Verified · Dysprosium Mac Catalyst
+
+          | Metric | Value |
+          | --- | --- |
+          | **Platform** | \`MACCATALYST\` (\`UIDeviceFamily = [6]\`, App Sandbox) |
+          | **Tests** | \`DysprosiumTests\` passed on Mac Catalyst |
+          | **Toolchain** | Xcode \`${XCODE_VERSION}\` (\`${XCODE_BUILD}\`) |
+          EOF

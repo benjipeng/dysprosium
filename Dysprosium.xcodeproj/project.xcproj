@@ -24,7 +24,8 @@
         {
           "target": "Dysprosium",
           "exclusions": [
-            "App/Info.plist"
+            "App/Info.plist",
+            "App/Dysprosium-macOS.entitlements"
           ]
         }
       ]
@@ -58,8 +59,13 @@
       ],
       "build-settings": {
         "ASSETCATALOG_COMPILER_APPICON_NAME": "AppIcon",
+        "CODE_SIGN_ENTITLEMENTS[sdk=macosx*]": "Dysprosium/App/Dysprosium-macOS.entitlements",
+        "CODE_SIGN_IDENTITY[sdk=macosx*]": "-",
         "CODE_SIGN_STYLE": "Automatic",
+        "CODE_SIGN_STYLE[sdk=macosx*]": "Manual",
         "CURRENT_PROJECT_VERSION": "$(DYSPROSIUM_CURRENT_PROJECT_VERSION)",
+        "DERIVE_MACCATALYST_PRODUCT_BUNDLE_IDENTIFIER": "NO",
+        "ENABLE_HARDENED_RUNTIME[sdk=macosx*]": "NO",
         "ENABLE_PREVIEWS": "YES",
         "GENERATE_INFOPLIST_FILE": "NO",
         "INFOPLIST_FILE": "Dysprosium/App/Info.plist",
@@ -76,12 +82,13 @@
         ],
         "PRODUCT_BUNDLE_IDENTIFIER": "$(DYSPROSIUM_BUNDLE_IDENTIFIER)",
         "PRODUCT_NAME": "$(TARGET_NAME)",
-        "SUPPORTED_PLATFORMS": "iphoneos iphonesimulator",
-        "SUPPORTS_MACCATALYST": "NO",
+        "SUPPORTED_PLATFORMS": "iphoneos iphonesimulator macosx",
+        "SUPPORTS_MACCATALYST": "YES",
         "SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD": "NO",
         "SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD": "NO",
         "SWIFT_VERSION": "$(SWIFT_VERSION)",
-        "TARGETED_DEVICE_FAMILY": "1,2"
+        "TARGETED_DEVICE_FAMILY": "1,2",
+        "TARGETED_DEVICE_FAMILY[sdk=macosx*]": "6"
       }
     },
     {
@@ -100,16 +107,21 @@
       ],
       "build-settings": {
         "BUNDLE_LOADER": "$(TEST_HOST)",
+        "CODE_SIGN_IDENTITY[sdk=macosx*]": "-",
         "CODE_SIGN_STYLE": "Automatic",
+        "CODE_SIGN_STYLE[sdk=macosx*]": "Manual",
         "CURRENT_PROJECT_VERSION": "5",
+        "ENABLE_HARDENED_RUNTIME[sdk=macosx*]": "NO",
         "GENERATE_INFOPLIST_FILE": "YES",
         "IPHONEOS_DEPLOYMENT_TARGET": "$(IPHONEOS_DEPLOYMENT_TARGET)",
         "MARKETING_VERSION": "0.1.4",
         "PRODUCT_BUNDLE_IDENTIFIER": "com.appautomaton.dysprosium.tests",
         "PRODUCT_NAME": "$(TARGET_NAME)",
-        "SUPPORTED_PLATFORMS": "iphoneos iphonesimulator",
+        "SUPPORTED_PLATFORMS": "iphoneos iphonesimulator macosx",
+        "SUPPORTS_MACCATALYST": "YES",
         "SWIFT_VERSION": "$(SWIFT_VERSION)",
         "TARGETED_DEVICE_FAMILY": "1,2",
+        "TARGETED_DEVICE_FAMILY[sdk=macosx*]": "6",
         "TEST_HOST": "$(BUILT_PRODUCTS_DIR)/Dysprosium.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Dysprosium"
       }
     }

@@ -31,6 +31,26 @@ extension EnvironmentValues {
     }
 }
 
+/// Bridges UIKit's `UITraitCollection.userInterfaceIdiom == .pad` exclusively so the root shell
+/// can replace iPadOS 18+/27's top-floating `UITabBarController` with a bottom Liquid Glass dock
+/// without affecting iPhone or iPhone Duo (whose idiom is `.phone` across all folded/unfolded postures).
+/// Multi-column content layouts continue to derive strictly from `GeometryProxy` (`DuoViewportMetrics`).
+private struct UsesPadBottomWorkspaceDockTraitKey: UITraitBridgedEnvironmentKey {
+    static let defaultValue: Bool = false
+
+    static func read(from traitCollection: UITraitCollection) -> Bool {
+        traitCollection.userInterfaceIdiom == .pad
+    }
+
+    static func write(to mutableTraits: inout UIMutableTraits, value: Bool) {}
+}
+
+extension EnvironmentValues {
+    public var usesPadBottomWorkspaceDock: Bool {
+        self[UsesPadBottomWorkspaceDockTraitKey.self]
+    }
+}
+
 /// Evaluates iPhone Duo viewport geometry, hinge `.division` creases, and `.occlusion` cutouts
 /// strictly from `GeometryProxy` without touching banned legacy APIs (`UIScreen.main`,
 /// `UIDevice.current.orientation`, or `userInterfaceIdiom`).

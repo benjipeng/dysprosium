@@ -1,3 +1,4 @@
+import CoreFoundation
 import Observation
 import SwiftUI
 import UIKit
@@ -344,6 +345,195 @@ public final class DysprosiumThemeStore {
         selectedPreset = preset
         tokens = DysprosiumTokens(preset: preset)
         UserDefaults.standard.set(preset.rawValue, forKey: Self.defaultsKey)
+    }
+}
+
+/// Cross-platform App UI Appearance (`System` / `Light` / `Dark`), completely decoupled from
+/// `Web Dark Mode` (`DarkReaderEngine`) so both iOS and macOS behave identically.
+public enum DysprosiumAppAppearance: String, CaseIterable, Identifiable, Codable, Sendable {
+    case system
+    case light
+    case dark
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .system: return L("System")
+        case .light: return L("Light")
+        case .dark: return L("Dark")
+        }
+    }
+
+    public var userInterfaceStyle: UIUserInterfaceStyle {
+        switch self {
+        case .system: return .unspecified
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
+
+    public var colorScheme: ColorScheme? {
+        switch self {
+        case .system: return nil
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
+}
+
+@Observable
+@MainActor
+public final class DysprosiumAppAppearanceStore {
+    public static let shared = DysprosiumAppAppearanceStore()
+    public static let appearanceDidChangeNotification = Notification.Name("com.appautomaton.dysprosium.appAppearanceDidChange")
+    private static let defaultsKey = "dysprosium.design.appAppearance.v1"
+
+    public var selection: DysprosiumAppAppearance {
+        didSet {
+            guard oldValue != selection else { return }
+            LiveContainerEnvironment.sharedDefaults.set(selection.rawValue, forKey: Self.defaultsKey)
+            if selection == .system {
+                applyToConnectedWindows()
+                NotificationCenter.default.post(name: Self.appearanceDidChangeNotification, object: self)
+            } else {
+                // Pin live WKWebViews to OS appearance before overriding UIWindow so webpages never
+                // see a single transient prefers-color-scheme flicker from App Appearance.
+                NotificationCenter.default.post(name: Self.appearanceDidChangeNotification, object: self)
+                applyToConnectedWindows()
+            }
+        }
+    }
+
+    public var userInterfaceStyle: UIUserInterfaceStyle {
+        selection.userInterfaceStyle
+    }
+
+    public var preferredColorScheme: ColorScheme? {
+        selection.colorScheme
+    }
+
+    private var windowObserverTokens: [NSObjectProtocol] = []
+    private var sceneTraitRegistrations: [ObjectIdentifier: any UITraitChangeRegistration] = [:]
+
+    private init() {
+        if let raw = LiveContainerEnvironment.sharedDefaults.string(forKey: Self.defaultsKey),
+           let parsed = DysprosiumAppAppearance(rawValue: raw) {
+            self.selection = parsed
+        } else {
+            self.selection = .system
+        }
+
+        let nc = NotificationCenter.default
+        windowObserverTokens.append(
+            nc.addObserver(forName: UIWindow.didBecomeVisibleNotification, object: nil, queue: .main) { [weak self] note in
+                let window = note.object as? UIWindow
+                MainActor.assumeIsolated {
+                    guard let self, let window else { return }
+                    if let scene = window.windowScene {
+                        self.registerSystemTraitObserverIfNeeded(for: scene)
+                    }
+                    let style = self.selection.userInterfaceStyle
+                    if window.overrideUserInterfaceStyle != style {
+                        window.overrideUserInterfaceStyle = style
+                    }
+                }
+            }
+        )
+        windowObserverTokens.append(
+            nc.addObserver(forName: UIScene.willConnectNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.applyToConnectedWindows()
+                }
+            }
+        )
+        windowObserverTokens.append(
+            nc.addObserver(forName: UIScene.didDisconnectNotification, object: nil, queue: .main) { [weak self] note in
+                let sceneID = (note.object as? UIWindowScene).map(ObjectIdentifier.init)
+                MainActor.assumeIsolated {
+                    if let sceneID {
+                        self?.sceneTraitRegistrations.removeValue(forKey: sceneID)
+                    }
+                }
+            }
+        )
+        #if targetEnvironment(macCatalyst)
+        if let dncClass: AnyClass = NSClassFromString("NSDistributedNotificationCenter"),
+           let unmanaged = (dncClass as AnyObject).perform(NSSelectorFromString("defaultCenter")),
+           let distributedCenter = unmanaged.takeUnretainedValue() as? NotificationCenter {
+            windowObserverTokens.append(
+                distributedCenter.addObserver(
+                    forName: Notification.Name("AppleInterfaceThemeChangedNotification"),
+                    object: nil,
+                    queue: .main
+                ) { _ in
+                    NotificationCenter.default.post(
+                        name: DysprosiumAppAppearanceStore.appearanceDidChangeNotification,
+                        object: nil
+                    )
+                }
+            )
+        }
+        #endif
+    }
+
+    private func registerSystemTraitObserverIfNeeded(for windowScene: UIWindowScene) {
+        let key = ObjectIdentifier(windowScene)
+        guard sceneTraitRegistrations[key] == nil else { return }
+        let reg = windowScene.registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (scene: UIWindowScene, _) in
+            NotificationCenter.default.post(name: Self.appearanceDidChangeNotification, object: scene)
+        }
+        sceneTraitRegistrations[key] = reg
+    }
+
+    /// Reads the genuine OS system appearance independently of Dysprosium's window-level
+    /// `App Appearance` override so `WKWebView` `prefers-color-scheme` stays strictly decoupled:
+    /// - On Mac Catalyst, `UIWindow.overrideUserInterfaceStyle` mutates `NSWindow.appearance` and
+    ///   back-propagates into `UIWindowScene.traitCollection`, so we read macOS's global
+    ///   `AppleInterfaceStyle` preference directly via CoreFoundation.
+    /// - On iOS / iPadOS, `UIWindowScene.traitCollection` sits above `UIWindow` and stays immune
+    ///   to `UIWindow.overrideUserInterfaceStyle`.
+    public func systemUserInterfaceStyle(for windowScene: UIWindowScene? = nil) -> UIUserInterfaceStyle {
+        #if targetEnvironment(macCatalyst)
+        if let raw = CFPreferencesCopyAppValue("AppleInterfaceStyle" as CFString, kCFPreferencesAnyApplication) as? String,
+           raw.caseInsensitiveCompare("Dark") == .orderedSame {
+            return .dark
+        }
+        return .light
+        #else
+        let candidateScene = windowScene
+            ?? UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .first(where: { $0.activationState == .foregroundActive })
+            ?? UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .first
+
+        if let scene = candidateScene {
+            let sceneStyle = scene.traitCollection.userInterfaceStyle
+            if sceneStyle == .light || sceneStyle == .dark {
+                return sceneStyle
+            }
+            let screenStyle = scene.screen.traitCollection.userInterfaceStyle
+            if screenStyle == .light || screenStyle == .dark {
+                return screenStyle
+            }
+        }
+        return .light
+        #endif
+    }
+
+    /// Propagates the chosen app appearance to every connected `UIWindow` so native window chrome
+    /// (macOS titlebar, iOS/iPadOS status bar, and sheets) matches while `WKWebView` stays decoupled.
+    public func applyToConnectedWindows() {
+        let style = selection.userInterfaceStyle
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            registerSystemTraitObserverIfNeeded(for: windowScene)
+            for window in windowScene.windows where window.overrideUserInterfaceStyle != style {
+                window.overrideUserInterfaceStyle = style
+            }
+        }
     }
 }
 

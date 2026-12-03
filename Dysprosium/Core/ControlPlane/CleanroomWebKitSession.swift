@@ -31,19 +31,35 @@ public extension SystemProxyBridge {
         guard SystemProxyWebKitRegistry.pathMonitor == nil else { return }
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { _ in
+            let current = Self.currentDescriptor()
             Task { @MainActor in
-                Self.syncAllTrackedDataStores()
+                Self.applyToAllTrackedDataStores(descriptor: current)
             }
         }
         monitor.start(queue: DispatchQueue(label: "com.dysprosium.system-proxy-monitor", qos: .utility))
         SystemProxyWebKitRegistry.pathMonitor = monitor
     }
 
+    /// Re-evaluates all live `WKWebsiteDataStore` instances off `@MainActor` (avoiding main-thread
+    /// socket probes on Mac Catalyst) and applies any updated proxy configuration on `@MainActor`.
+    static func syncAllTrackedDataStoresAsync() {
+        Task.detached(priority: .utility) {
+            let current = Self.currentDescriptor()
+            await MainActor.run {
+                Self.applyToAllTrackedDataStores(descriptor: current)
+            }
+        }
+    }
+
     /// Re-evaluates all live `WKWebsiteDataStore` instances whenever network interfaces, VPN/TUN
     /// state, or Wi-Fi proxy settings change in foreground (e.g., Wi-Fi -> 5G handoff or Control Center VPN toggle).
     @MainActor
     static func syncAllTrackedDataStores() {
-        let current = currentDescriptor()
+        applyToAllTrackedDataStores(descriptor: currentDescriptor())
+    }
+
+    @MainActor
+    private static func applyToAllTrackedDataStores(descriptor current: ProxyDescriptor?) {
         var staleKeys: [ObjectIdentifier] = []
         for (key, tracked) in SystemProxyWebKitRegistry.trackedDataStores {
             guard let store = tracked.store else {
@@ -1077,6 +1093,7 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
         wv.isOpaque = true
         wv.backgroundColor = .systemBackground
         wv.scrollView.backgroundColor = .systemBackground
+        applyWebViewInterfaceStyle(on: wv, effectiveDarkEnabled: activeAutoDark)
         if let activeBootSeed {
             wv.customUserAgent = FingerprintShieldEngine.persona(forSeed: activeBootSeed, profile: activeUAProfile).userAgent
         } else {
@@ -1848,15 +1865,17 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
             return false
         }()
 
+        let effectiveDarkForHost = resolvedAutoDarkMode(
+            global: CleanroomBrowserStore.persistedAutoWebPageDarkMode,
+            forHost: normalized
+        )
+        applyWebViewInterfaceStyle(on: wv, effectiveDarkEnabled: effectiveDarkForHost)
+
         if scriptsNeedUpdate {
             lastInstalledScriptSignature = sig
             let activeSeed = effectiveFingerprintSeed
             let effectiveUA = resolvedUserAgentProfile(
                 global: effectiveProfileUserAgent,
-                forHost: normalized
-            )
-            let effectiveDark = resolvedAutoDarkMode(
-                global: CleanroomBrowserStore.persistedAutoWebPageDarkMode,
                 forHost: normalized
             )
 
@@ -1867,7 +1886,7 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
                 includeFingerprintShield: activeSeed != nil,
                 fingerprintSeedOverride: activeSeed,
                 userAgentProfileOverride: effectiveUA,
-                autoWebPageDarkModeOverride: effectiveDark
+                autoWebPageDarkModeOverride: effectiveDarkForHost
             )
         } else {
             blocker.pruneSubframeScriptletsIfMainHostChanged(to: normalized, on: controller)
@@ -2039,11 +2058,58 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
         }
     }
 
+    /// Pure policy keeping `WKWebView`'s CSS `prefers-color-scheme` strictly decoupled from
+    /// Dysprosium's window-level `App Appearance`:
+    /// - `Web Dark Mode = On` (and not site-bypassed) forces `.dark` for dark themes or `.light` for `Paper`.
+    /// - `Web Dark Mode = Auto`, `Off`, or site-bypassed NEVER inherits `App Appearance` (`.light`/`.dark`)
+    ///   from `UIWindow.overrideUserInterfaceStyle`: when `App Appearance` is `.system`, `.unspecified` tracks
+    ///   the OS directly; when `App Appearance` overrides the window, `WKWebView` is explicitly pinned to the
+    ///   genuine OS system appearance (`systemInterfaceStyle`) so webpages follow OS Dark/Light Mode alone.
+    public static func resolvedWebViewInterfaceStyle(
+        effectiveDarkEnabled: Bool,
+        modeBehavior: DarkReaderEngine.WebDarkModeBehavior,
+        presetIsDarkScheme: Bool,
+        appAppearance: DysprosiumAppAppearance,
+        systemInterfaceStyle: UIUserInterfaceStyle
+    ) -> UIUserInterfaceStyle {
+        if effectiveDarkEnabled, modeBehavior == .on {
+            return presetIsDarkScheme ? .dark : .light
+        }
+        if appAppearance == .system {
+            return .unspecified
+        }
+        return systemInterfaceStyle == .dark ? .dark : .light
+    }
+
+    /// Re-synchronizes `WKWebView.overrideUserInterfaceStyle` whenever `App Appearance` or the
+    /// OS system appearance changes while this tab holds a live `WKWebView`.
+    public func syncWebViewInterfaceStyle() {
+        guard let wv = backingWebView else { return }
+        let effectiveEnabled = resolvedAutoDarkMode(global: CleanroomBrowserStore.persistedAutoWebPageDarkMode)
+        applyWebViewInterfaceStyle(on: wv, effectiveDarkEnabled: effectiveEnabled)
+    }
+
+    private func applyWebViewInterfaceStyle(on wv: WKWebView, effectiveDarkEnabled: Bool) {
+        let dark = DarkReaderEngine.shared
+        let appearanceStore = DysprosiumAppAppearanceStore.shared
+        let desiredStyle = Self.resolvedWebViewInterfaceStyle(
+            effectiveDarkEnabled: effectiveDarkEnabled,
+            modeBehavior: dark.modeBehavior,
+            presetIsDarkScheme: dark.themePreset.isDarkScheme,
+            appAppearance: appearanceStore.selection,
+            systemInterfaceStyle: appearanceStore.systemUserInterfaceStyle(for: wv.window?.windowScene)
+        )
+        if wv.overrideUserInterfaceStyle != desiredStyle {
+            wv.overrideUserInterfaceStyle = desiredStyle
+        }
+    }
+
     public func applyAutoWebPageDarkMode(_ enabled: Bool) {
         let effectiveEnabled = resolvedAutoDarkMode(global: enabled)
         lastAppliedAutoDarkMode = effectiveEnabled
         lastAppliedDarkConfigKey = Self.darkConfigKey(effectiveEnabled: effectiveEnabled)
         guard let wv = backingWebView else { return }
+        applyWebViewInterfaceStyle(on: wv, effectiveDarkEnabled: effectiveEnabled)
 
         let host = activeNavigationHost
         let effectiveShield = resolvedEffectiveShield(forHost: host, globalEnabled: isShieldEnabled)
@@ -2834,9 +2900,11 @@ extension CleanroomWebKitSession: WKNavigationDelegate, WKUIDelegate, WKDownload
         }
         if let metaTheme = webView.themeColor {
             pageCanvasColor = metaTheme
+            webView.underPageBackgroundColor = metaTheme
             webView.scrollView.backgroundColor = metaTheme
             return
         }
+        webView.underPageBackgroundColor = nil
         webView.evaluateJavaScript(BrowserInjectedScripts.pageCanvasColorProbe) { [weak self] result, _ in
             guard let csv = result as? String else { return }
             let parts = csv.split(separator: ",").compactMap { Double($0) }
@@ -2845,6 +2913,7 @@ extension CleanroomWebKitSession: WKNavigationDelegate, WKUIDelegate, WKDownload
             Task { @MainActor [weak self] in
                 guard let self, let liveWV = self.backingWebView, liveWV.themeColor == nil, !self.isSyntheticDarkActive else { return }
                 self.pageCanvasColor = sampled
+                liveWV.underPageBackgroundColor = sampled
                 liveWV.scrollView.backgroundColor = sampled
             }
         }
@@ -2923,6 +2992,13 @@ extension CleanroomWebKitSession: WKNavigationDelegate, WKUIDelegate, WKDownload
             let isKnownAuth = Self.isTrustedAuthPopupHost(targetURL.host())
 
             if !effectiveShield || isExplicitGesture || isSameSite || isKnownAuth {
+                let isCommandOrMiddleClick = navigationAction.navigationType == .linkActivated
+                    && (navigationAction.modifierFlags.contains(.command) || navigationAction.buttonNumber.contains(.button(3)))
+                if isCommandOrMiddleClick, let onOpenLinkInTab {
+                    let activateNewTab = navigationAction.modifierFlags.contains(.shift)
+                    onOpenLinkInTab(targetURL, isPrivate, activateNewTab)
+                    return nil
+                }
                 if let childWebView = onCreateChildWebViewTab?(configuration, targetURL) {
                     return childWebView
                 }
@@ -3134,6 +3210,19 @@ extension CleanroomWebKitSession: WKNavigationDelegate, WKUIDelegate, WKDownload
             blockedPopupCount += 1
             decisionHandler(.cancel, preferences)
             return
+        }
+
+        if navigationAction.navigationType == .linkActivated,
+           ["http", "https"].contains(scheme),
+           let onOpenLinkInTab {
+            let isCommandClick = navigationAction.modifierFlags.contains(.command)
+            let isMiddleClick = navigationAction.buttonNumber.contains(.button(3))
+            if isCommandClick || isMiddleClick {
+                let activateNewTab = navigationAction.modifierFlags.contains(.shift)
+                onOpenLinkInTab(url, isPrivate, activateNewTab)
+                decisionHandler(.cancel, preferences)
+                return
+            }
         }
 
         if navigationAction.targetFrame?.isMainFrame == true,

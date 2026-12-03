@@ -23,8 +23,17 @@ Dysprosium (`Dy`) is a LiveContainer-native high-concurrency downloader and WebK
 - Suspend background tab media (`setAllMediaPlaybackSuspended(true)`) and use lazy tab hydration so inactive tabs do not burn CPU or wake decoders.
 - Verify settled process CPU and RSS (`ps`) on `Release` builds alongside Simulator UI verification.
 
+## Cross-Platform Mac Catalyst Invariants
+
+- Keep all shared browsing, transport, SQLite, Dark Reader, Content Blocker, and Profile logic in shared Swift files. Isolate macOS desktop chrome strictly behind `#if targetEnvironment(macCatalyst)` (`Views/MacDesktopWorkspaceView.swift` and the Mac navigation bar branch in `BrowserWorkspaceView.swift`) using `@ViewBuilder` rather than wrapping iOS roots in extra SwiftUI containers.
+- Scope every macOS-specific Xcode build setting (`CODE_SIGN_ENTITLEMENTS`, `CODE_SIGN_IDENTITY`, `CODE_SIGN_STYLE`, `ENABLE_HARDENED_RUNTIME`, `TARGETED_DEVICE_FAMILY = 6`) strictly to `[sdk=macosx*]` in `Dysprosium.xcodeproj/project.xcproj` so iOS builds always stay `platform IOS`, `sdk 27.2`, `UIDeviceFamily = [1, 2]` with zero macOS sandbox entitlements.
+- Keep `DysprosiumAppAppearanceStore` (`System` / `Light` / `Dark`) decoupled from `Web Dark Mode` (`DarkReaderEngine`) across both iOS and macOS, and share hardware-keyboard shortcuts (`⌘1..9`, `⇧⌘[`/`]`, `⌥⌘L`, `⌘,`, `⌘+Click`) across iOS, iPadOS, and Mac Catalyst.
+- Keep Mac Catalyst menu bar `UIKeyCommand` actions (`⌘T`, `⌘W`, `⇧⌘N`, `⇧⌘T`) on `extension UIApplication` (always in the responder chain) so `⌘W` closes the active tab rather than the window (`⇧⌘W`).
+- Any change to shared Core, project settings, or shared views must verify **both** iOS (`scripts/build_livecontainer_ipa.sh` + `DysprosiumTests` on iOS Simulator, plus 3-posture `iphone_duo_27_2` check when touching shared UI) and Mac Catalyst (`scripts/build_macos_catalyst.sh` + `DysprosiumTests` on Mac Catalyst).
+
 ## References
 
 - Project overview and installation: [`README.md`](README.md)
 - Architecture and runtime contracts: [`ARCHITECTURE.md`](ARCHITECTURE.md)
 - Unsigned LiveContainer Release IPA builder: [`scripts/build_livecontainer_ipa.sh`](scripts/build_livecontainer_ipa.sh)
+- Sandboxed Mac Catalyst Release builder/installer: [`scripts/build_macos_catalyst.sh`](scripts/build_macos_catalyst.sh)

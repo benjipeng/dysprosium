@@ -789,7 +789,7 @@ public final class BrowserSQLiteStore: @unchecked Sendable {
             let storeIDStr = sqlite3_column_type(stmt, 5) == SQLITE_NULL ? nil : Self.columnText(stmt, index: 5)
             let parsedStoreUUID = storeIDStr.flatMap(UUID.init(uuidString:))
             let seed = Self.columnText(stmt, index: 6)
-            let ua = BrowserUserAgentProfile(rawValue: Self.columnText(stmt, index: 7)) ?? .iosSafari
+            let ua = BrowserUserAgentProfile(rawValue: Self.columnText(stmt, index: 7)) ?? .platformDefault
             let search = BrowserSearchEngine(rawValue: Self.columnText(stmt, index: 8)) ?? .duckDuckGo
             let template = Self.columnText(stmt, index: 9)
             let sortOrder = sqlite3_column_double(stmt, 10)

@@ -1,0 +1,110 @@
+name: Build & Verify Mac Catalyst Release Archive
+description: Reads Version.xcconfig, builds and verifies the Optimize-for-Mac (UIDeviceFamily = [6], App Sandbox) Release Mac Catalyst bundle, zips it via ditto, and generates its SHA-256 digest.
+
+inputs:
+  version-config:
+    description: Path to Version.xcconfig
+    required: false
+    default: "Version.xcconfig"
+  derived-data-path:
+    description: Workspace-relative DerivedData directory
+    required: false
+    default: "DerivedData-MacCatalyst"
+  expected-tag:
+    description: Optional release tag (e.g. v0.2.0) that must match DYSPROSIUM_MARKETING_VERSION
+    required: false
+    default: ""
+  sign-identity:
+    description: Code signing identity for the Mac Catalyst bundle (default ad-hoc "-")
+    required: false
+    default: "-"
+
+outputs:
+  version:
+    description: Marketing version from Version.xcconfig
+    value: ${{ steps.meta.outputs.version }}
+  build-number:
+    description: Build number from Version.xcconfig
+    value: ${{ steps.meta.outputs.build_number }}
+  mac-zip-name:
+    description: Versioned macOS Catalyst zip filename
+    value: ${{ steps.build.outputs.mac_zip_name }}
+  mac-zip-path:
+    description: Workspace-relative path to the versioned macOS Catalyst zip
+    value: ${{ steps.build.outputs.mac_zip_path }}
+  mac-sha256-path:
+    description: Workspace-relative path to the macOS Catalyst SHA-256 checksum file
+    value: ${{ steps.build.outputs.mac_sha256_path }}
+  mac-zip-sha256:
+    description: Hex-encoded SHA-256 digest of the versioned macOS Catalyst zip
+    value: ${{ steps.build.outputs.mac_zip_sha256 }}
+  mac-zip-size:
+    description: Human-readable size of the versioned macOS Catalyst zip
+    value: ${{ steps.build.outputs.mac_zip_size }}
+  mac-sdk-version:
+    description: Verified LC_BUILD_VERSION Mac Catalyst SDK version from vtool
+    value: ${{ steps.build.outputs.mac_sdk_version }}
+
+runs:
+  using: composite
+  steps:
+    - name: Read & validate Version.xcconfig
+      id: meta
+      shell: bash
+      env:
+        VERSION_CONFIG: ${{ inputs.version-config }}
+        EXPECTED_TAG: ${{ inputs.expected-tag }}
+      run: |
+        set -euo pipefail
+        bash scripts/version_metadata.sh \
+          --file "$VERSION_CONFIG" \
+          --verify-tag "$EXPECTED_TAG" \
+          --github-output "$GITHUB_OUTPUT"
+
+    - name: Build, verify, zip Mac Catalyst bundle & compute SHA-256
+      id: build
+      shell: bash
+      env:
+        VERSION: ${{ steps.meta.outputs.version }}
+        BUILD_NUM: ${{ steps.meta.outputs.build_number }}
+        DERIVED_DATA_REL: ${{ inputs.derived-data-path }}
+        SIGN_IDENTITY: ${{ inputs.sign-identity }}
+      run: |
+        set -euo pipefail
+        DERIVED_DATA_PATH="${PWD}/${DERIVED_DATA_REL}" \
+          zsh scripts/build_macos_catalyst.sh \
+          --sign-identity "$SIGN_IDENTITY" \
+          --output-dir "${PWD}/build-maccatalyst"
+
+        APP_BUNDLE="build-maccatalyst/Dysprosium.app"
+        if [ ! -d "$APP_BUNDLE" ]; then
+          echo "Error: Expected Mac Catalyst bundle not found at '${APP_BUNDLE}'" >&2
+          ls -la build-maccatalyst/
+          exit 1
+        fi
+
+        ZIP_NAME="Dysprosium-v${VERSION}_b${BUILD_NUM}-macOS-arm64.zip"
+        ZIP_PATH="build-maccatalyst/${ZIP_NAME}"
+        SHA_PATH="${ZIP_PATH}.sha256"
+
+        rm -f "$ZIP_PATH" "$SHA_PATH"
+        ditto -c -k --sequesterRsrc --keepParent "$APP_BUNDLE" "$ZIP_PATH"
+        (
+          cd build-maccatalyst
+          shasum -a 256 "$ZIP_NAME" > "${ZIP_NAME}.sha256"
+        )
+
+        ZIP_SHA256="$(awk '{print $1}' "$SHA_PATH")"
+        ZIP_SIZE="$(du -h "$ZIP_PATH" | awk '{print $1}')"
+        SDK_VERSION="$(vtool -show-build "${APP_BUNDLE}/Contents/MacOS/Dysprosium" | awk '/^[[:space:]]*sdk / {print $2; exit}')"
+
+        ls -lh "$ZIP_PATH" "$SHA_PATH"
+
+        {
+          echo "mac_zip_name=${ZIP_NAME}"
+          echo "mac_zip_path=${ZIP_PATH}"
+          echo "mac_sha256_path=${SHA_PATH}"
+          echo "mac_zip_sha256=${ZIP_SHA256}"
+          echo "mac_zip_size=${ZIP_SIZE}"
+          echo "mac_sdk_version=${SDK_VERSION}"
+        } >> "$GITHUB_OUTPUT"

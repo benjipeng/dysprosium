@@ -7,7 +7,9 @@ Frameworks/
 
 # Xcode & build artifacts
 build/
+build-maccatalyst/
 DerivedData/
+DerivedData-*/
 *.ipa
 *.xcarchive
 *.xcuserdata

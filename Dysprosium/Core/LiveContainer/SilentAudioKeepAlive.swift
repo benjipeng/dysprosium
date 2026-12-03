@@ -73,7 +73,11 @@ public final class SilentAudioKeepAlive {
     }
 
     private var shouldRunNow: Bool {
-        isRequiredByTransfers && isBackgroundOrResigning && LiveContainerEnvironment.isRunningInLiveContainer
+        #if targetEnvironment(macCatalyst)
+        return false
+        #else
+        return isRequiredByTransfers && isBackgroundOrResigning && LiveContainerEnvironment.isRunningInLiveContainer
+        #endif
     }
 
     private func reconcileState() {
@@ -121,6 +125,9 @@ public final class SilentAudioKeepAlive {
     }
 
     private func startAudioGraph() throws {
+        #if targetEnvironment(macCatalyst)
+        throw CocoaError(.featureUnsupported)
+        #else
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
         try? session.setPreferredIOBufferDuration(0.5)
@@ -142,6 +149,7 @@ public final class SilentAudioKeepAlive {
 
         self.engine = engine
         self.playerNode = player
+        #endif
     }
 
     private func tearDownAudioGraph() {

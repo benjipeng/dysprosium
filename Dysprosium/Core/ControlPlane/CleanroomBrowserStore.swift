@@ -11,9 +11,17 @@ public enum BrowserUserAgentProfile: String, CaseIterable, Codable, Identifiable
 
     public static let defaultsKey = "dysprosium.browser.userAgentProfile"
 
+    public static var platformDefault: BrowserUserAgentProfile {
+        #if targetEnvironment(macCatalyst)
+        return .macosSafari
+        #else
+        return .iosSafari
+        #endif
+    }
+
     public static var persistedCurrent: BrowserUserAgentProfile {
         let raw = CleanroomBrowserStore.readSharedString(forKey: defaultsKey) ?? ""
-        return BrowserUserAgentProfile(rawValue: raw) ?? .iosSafari
+        return BrowserUserAgentProfile(rawValue: raw) ?? .platformDefault
     }
 
     public var title: String {
@@ -775,8 +783,28 @@ public final class CleanroomBrowserStore {
         lifecycleObserverTokens.append(
             nc.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    SystemProxyBridge.syncAllTrackedDataStores()
+                    SystemProxyBridge.syncAllTrackedDataStoresAsync()
                     self?.refreshFromSharedStoreIfChanged()
+                }
+            }
+        )
+        #if targetEnvironment(macCatalyst)
+        lifecycleObserverTokens.append(
+            nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
+                SystemProxyBridge.syncAllTrackedDataStoresAsync()
+            }
+        )
+        #endif
+        lifecycleObserverTokens.append(
+            nc.addObserver(forName: DysprosiumAppAppearanceStore.appearanceDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    for tab in self.tabs {
+                        tab.syncWebViewInterfaceStyle()
+                    }
+                    for tab in self.privateTabs {
+                        tab.syncWebViewInterfaceStyle()
+                    }
                 }
             }
         )
@@ -1254,7 +1282,7 @@ public final class CleanroomBrowserStore {
         name: String,
         symbolName: String = "briefcase.fill",
         palettePreset: DysprosiumPalettePreset? = nil,
-        userAgentProfile: BrowserUserAgentProfile = .iosSafari,
+        userAgentProfile: BrowserUserAgentProfile = .platformDefault,
         searchEngine: BrowserSearchEngine = .duckDuckGo,
         customSearchTemplate: String = BrowserSearchEngine.defaultCustomTemplate,
         copyFavoritesFromDefault: Bool = false,

@@ -1,4 +1,4 @@
-name: Release LiveContainer IPA
+name: Release (iOS IPA & macOS Catalyst)
 
 run-name: "Release · ${{ github.ref_name }} · #${{ github.run_number }}"
 
@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       publish_release:
-        description: "Create or update a GitHub Release with the built IPA"
+        description: "Create or update a GitHub Release with iOS IPA and macOS Catalyst archive"
         type: boolean
         default: true
       prerelease:
@@ -17,7 +17,7 @@ on:
         type: boolean
         default: false
       run_tests:
-        description: "Run DysprosiumTests on iOS 27.2 Simulator before packaging"
+        description: "Run DysprosiumTests on iOS 27.2 Simulator and Mac Catalyst before packaging"
         type: boolean
         default: true
       release_tag:
@@ -42,9 +42,9 @@ env:
 
 jobs:
   build-and-release:
-    name: Test, Build & Publish IPA (Xcode 27.2)
+    name: Test, Build & Publish iOS + macOS (Xcode 27.2)
     runs-on: xcode-27
-    timeout-minutes: 35
+    timeout-minutes: 55
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -68,13 +68,13 @@ jobs:
             --verify-tag "$expected_tag" \
             --github-output "$GITHUB_OUTPUT"
 
-      - name: Setup Xcode 27.2 & Cache
+      - name: Setup Xcode 27.2 & iOS Cache
         id: xcode
         uses: ./.github/actions/setup-xcode
         with:
           cache-prefix: dysprosium-release
 
-      - name: Run DysprosiumTests Gate
+      - name: Run DysprosiumTests Gate (iOS Simulator)
         if: github.event_name == 'push' || inputs.run_tests == true
         uses: ./.github/actions/run-tests
 
@@ -84,6 +84,34 @@ jobs:
         with:
           expected-tag: ${{ steps.meta.outputs.release_tag }}
 
+      - name: Setup Mac Catalyst Cache
+        uses: ./.github/actions/setup-xcode
+        with:
+          cache-prefix: dysprosium-release-maccatalyst
+          derived-data-path: DerivedData-MacCatalyst
+
+      - name: Run DysprosiumTests Gate (Mac Catalyst)
+        if: github.event_name == 'push' || inputs.run_tests == true
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset SDKROOT
+          xcodebuild \
+            -project Dysprosium.xcodeproj \
+            -scheme Dysprosium \
+            -configuration Debug \
+            -destination 'platform=macOS,variant=Mac Catalyst' \
+            -derivedDataPath DerivedData-MacCatalyst \
+            CODE_SIGN_IDENTITY="-" \
+            test
+
+      - name: Package & Verify Mac Catalyst Archive
+        id: macpkg
+        uses: ./.github/actions/package-macos-catalyst
+        with:
+          expected-tag: ${{ steps.meta.outputs.release_tag }}
+          derived-data-path: DerivedData-MacCatalyst
+
       - name: Upload Release IPA Artifact
         uses: actions/upload-artifact@v6
         with:
@@ -91,6 +119,15 @@ jobs:
           path: |
             build/Dysprosium-v*.ipa
             build/Dysprosium-v*.ipa.sha256
+          retention-days: 30
+
+      - name: Upload Release macOS Catalyst Artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: Dysprosium-v${{ steps.macpkg.outputs.version }}_b${{ steps.macpkg.outputs.build-number }}-macOS-arm64
+          path: |
+            build-maccatalyst/Dysprosium-v*-macOS-arm64.zip
+            build-maccatalyst/Dysprosium-v*-macOS-arm64.zip.sha256
           retention-days: 30
 
       - name: Publish GitHub Release
@@ -105,6 +142,12 @@ jobs:
           IPA_SHA256: ${{ steps.pkg.outputs.ipa-sha256 }}
           IPA_SIZE: ${{ steps.pkg.outputs.ipa-size }}
           SDK_VERSION: ${{ steps.pkg.outputs.sdk-version }}
+          MAC_ZIP_PATH: ${{ steps.macpkg.outputs.mac-zip-path }}
+          MAC_SHA_PATH: ${{ steps.macpkg.outputs.mac-sha256-path }}
+          MAC_ZIP_NAME: ${{ steps.macpkg.outputs.mac-zip-name }}
+          MAC_ZIP_SHA256: ${{ steps.macpkg.outputs.mac-zip-sha256 }}
+          MAC_ZIP_SIZE: ${{ steps.macpkg.outputs.mac-zip-size }}
+          MAC_SDK_VERSION: ${{ steps.macpkg.outputs.mac-sdk-version }}
           XCODE_VERSION: ${{ steps.xcode.outputs.version }}
           XCODE_BUILD: ${{ steps.xcode.outputs.build }}
           SOURCE_SHA: ${{ github.sha }}
@@ -115,7 +158,7 @@ jobs:
         run: bash scripts/publish_github_release.sh
 
       - name: Write Release Summary
-        if: always() && steps.pkg.outcome == 'success'
+        if: always() && steps.pkg.outcome == 'success' && steps.macpkg.outcome == 'success'
         env:
           RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
           VERSION: ${{ steps.pkg.outputs.version }}
@@ -124,6 +167,10 @@ jobs:
           IPA_SIZE: ${{ steps.pkg.outputs.ipa-size }}
           IPA_SHA256: ${{ steps.pkg.outputs.ipa-sha256 }}
           SDK_VERSION: ${{ steps.pkg.outputs.sdk-version }}
+          MAC_ZIP_NAME: ${{ steps.macpkg.outputs.mac-zip-name }}
+          MAC_ZIP_SIZE: ${{ steps.macpkg.outputs.mac-zip-size }}
+          MAC_ZIP_SHA256: ${{ steps.macpkg.outputs.mac-zip-sha256 }}
+          MAC_SDK_VERSION: ${{ steps.macpkg.outputs.mac-sdk-version }}
           XCODE_VERSION: ${{ steps.xcode.outputs.version }}
           XCODE_BUILD: ${{ steps.xcode.outputs.build }}
           PUBLISHED: ${{ github.event_name == 'push' || inputs.publish_release == true }}
@@ -134,9 +181,10 @@ jobs:
           | Metric | Value |
           | --- | --- |
           | **Tag** | \`${RELEASE_TAG}\` |
-          | **IPA** | \`${IPA_NAME}\` (${IPA_SIZE}) |
-          | **SHA-256** | \`${IPA_SHA256}\` |
-          | **SDK** | \`iphoneos${SDK_VERSION}\` (\`arm64\`) |
+          | **iOS / iPadOS IPA** | \`${IPA_NAME}\` (${IPA_SIZE}) · \`iphoneos${SDK_VERSION}\` |
+          | **IPA SHA-256** | \`${IPA_SHA256}\` |
+          | **macOS Catalyst** | \`${MAC_ZIP_NAME}\` (${MAC_ZIP_SIZE}) · \`macosx${MAC_SDK_VERSION}\` |
+          | **macOS SHA-256** | \`${MAC_ZIP_SHA256}\` |
           | **Toolchain** | Xcode \`${XCODE_VERSION}\` (\`${XCODE_BUILD}\`) |
           | **Release published** | \`${PUBLISHED}\` |
           EOF

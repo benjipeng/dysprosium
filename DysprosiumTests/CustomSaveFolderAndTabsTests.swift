@@ -1,8 +1,10 @@
 import Foundation
 import ObjectiveC.runtime
 import PDFKit
+import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
+import WebKit
 import XCTest
 @testable import Dysprosium
 
@@ -350,4 +352,323 @@ final class CustomSaveFolderAndTabsTests: XCTestCase {
             )
         }
     }
+
+    @MainActor
+    func testCrossPlatformBoundaryDefaultsAndDecoupledAppAppearance() throws {
+        // App Appearance must remain strictly decoupled from Web Dark Mode on both iOS/iPadOS and macOS.
+        XCTAssertEqual(DysprosiumAppAppearance.system.userInterfaceStyle, .unspecified)
+        XCTAssertNil(DysprosiumAppAppearance.system.colorScheme)
+        XCTAssertEqual(DysprosiumAppAppearance.light.userInterfaceStyle, .light)
+        XCTAssertEqual(DysprosiumAppAppearance.light.colorScheme, .light)
+        XCTAssertEqual(DysprosiumAppAppearance.dark.userInterfaceStyle, .dark)
+        XCTAssertEqual(DysprosiumAppAppearance.dark.colorScheme, .dark)
+
+        // Verify the full decoupling policy matrix:
+        // OS Light + App Appearance Dark + Web Dark Mode Auto/Off must keep WKWebView in Light Mode.
+        XCTAssertEqual(
+            CleanroomWebKitSession.resolvedWebViewInterfaceStyle(
+                effectiveDarkEnabled: true,
+                modeBehavior: .auto,
+                presetIsDarkScheme: true,
+                appAppearance: .dark,
+                systemInterfaceStyle: .light
+            ),
+            .light
+        )
+        XCTAssertEqual(
+            CleanroomWebKitSession.resolvedWebViewInterfaceStyle(
+                effectiveDarkEnabled: false,
+                modeBehavior: .off,
+                presetIsDarkScheme: true,
+                appAppearance: .dark,
+                systemInterfaceStyle: .light
+            ),
+            .light
+        )
+        // OS Dark + App Appearance Light + Web Dark Mode Auto must still follow OS Dark Mode.
+        XCTAssertEqual(
+            CleanroomWebKitSession.resolvedWebViewInterfaceStyle(
+                effectiveDarkEnabled: true,
+                modeBehavior: .auto,
+                presetIsDarkScheme: true,
+                appAppearance: .light,
+                systemInterfaceStyle: .dark
+            ),
+            .dark
+        )
+        // Web Dark Mode On forces preset scheme regardless of OS or App Appearance.
+        XCTAssertEqual(
+            CleanroomWebKitSession.resolvedWebViewInterfaceStyle(
+                effectiveDarkEnabled: true,
+                modeBehavior: .on,
+                presetIsDarkScheme: true,
+                appAppearance: .light,
+                systemInterfaceStyle: .light
+            ),
+            .dark
+        )
+        XCTAssertEqual(
+            CleanroomWebKitSession.resolvedWebViewInterfaceStyle(
+                effectiveDarkEnabled: true,
+                modeBehavior: .on,
+                presetIsDarkScheme: false,
+                appAppearance: .dark,
+                systemInterfaceStyle: .dark
+            ),
+            .light
+        )
+        // App Appearance System leaves Auto/Off unspecified so UIKit tracks OS automatically.
+        XCTAssertEqual(
+            CleanroomWebKitSession.resolvedWebViewInterfaceStyle(
+                effectiveDarkEnabled: true,
+                modeBehavior: .auto,
+                presetIsDarkScheme: true,
+                appAppearance: .system,
+                systemInterfaceStyle: .light
+            ),
+            .unspecified
+        )
+
+        let probeDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dy-platform-boundary-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: probeDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: probeDir) }
+
+        #if targetEnvironment(macCatalyst)
+        XCTAssertEqual(BrowserUserAgentProfile.platformDefault, .macosSafari)
+        XCTAssertEqual(
+            CustomSaveFolderManager.displayBreadcrumb(for: probeDir),
+            L("Finder › \(probeDir.lastPathComponent)"),
+            "Mac Catalyst custom folders must display Finder breadcrumb"
+        )
+        let bookmark = try XCTUnwrap(CustomSaveFolderManager.createPersistentBookmark(for: probeDir))
+        var isStale = false
+        let resolved = try XCTUnwrap(CustomSaveFolderManager.resolvePersistentBookmark(bookmark, isStale: &isStale))
+        XCTAssertEqual(resolved.standardizedFileURL.path, probeDir.standardizedFileURL.path)
+
+        // Verify Mac dedicated Clash Verge loopback proxy override only engages on port 7897 (or explicit UserDefaults),
+        // parses both NSNumber and String ("0" disables), and never hijacks unrelated local proxies (e.g. Charles 8888).
+        let clashBase = SystemProxyBridge.ProxyDescriptor(
+            kind: .httpConnect,
+            host: "127.0.0.1",
+            port: 7897,
+            excludedDomains: ["localhost"]
+        )
+        let overridden = SystemProxyBridge.resolveMacDedicatedLoopbackOverride(
+            base: clashBase,
+            configuredRawValue: nil,
+            portProbe: { $0 == 7899 }
+        )
+        XCTAssertEqual(overridden.port, 7899)
+
+        let charlesBase = SystemProxyBridge.ProxyDescriptor(
+            kind: .httpConnect,
+            host: "127.0.0.1",
+            port: 8888,
+            excludedDomains: ["localhost"]
+        )
+        let untouchedCharles = SystemProxyBridge.resolveMacDedicatedLoopbackOverride(
+            base: charlesBase,
+            configuredRawValue: nil,
+            portProbe: { _ in true }
+        )
+        XCTAssertEqual(untouchedCharles.port, 8888, "Non-Clash loopback proxy must never be hijacked by default 7899 override")
+
+        let disabledByString = SystemProxyBridge.resolveMacDedicatedLoopbackOverride(
+            base: clashBase,
+            configuredRawValue: "0",
+            portProbe: { _ in true }
+        )
+        XCTAssertEqual(disabledByString.port, 7897, "String '0' from `defaults write` must disable the dedicated proxy override")
+
+        let customByString = SystemProxyBridge.resolveMacDedicatedLoopbackOverride(
+            base: charlesBase,
+            configuredRawValue: "7901",
+            portProbe: { $0 == 7901 }
+        )
+        XCTAssertEqual(customByString.port, 7901)
+        #else
+        XCTAssertEqual(BrowserUserAgentProfile.platformDefault, .iosSafari)
+        XCTAssertEqual(
+            CustomSaveFolderManager.displayBreadcrumb(for: probeDir),
+            L("Files › \(probeDir.lastPathComponent)"),
+            "iOS custom folders must preserve Files.app breadcrumb"
+        )
+        #endif
+    }
+
+    @MainActor
+    func testLiveWebViewPrefersColorSchemeDecoupledFromAppAppearance() async throws {
+        let scene = try XCTUnwrap(
+            UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        )
+        let window = try XCTUnwrap(scene.windows.first)
+
+        let appearanceStore = DysprosiumAppAppearanceStore.shared
+        let darkEngine = DarkReaderEngine.shared
+        let savedAppearance = appearanceStore.selection
+        let savedBehavior = darkEngine.modeBehavior
+        let savedPreset = darkEngine.themePreset
+        let savedWindowStyle = window.overrideUserInterfaceStyle
+
+        let session = CleanroomWebKitSession(isPrivate: true)
+        let webView = session.ensureWebView()
+        webView.frame = CGRect(x: 0, y: 0, width: 320, height: 240)
+        window.addSubview(webView)
+
+        defer {
+            webView.removeFromSuperview()
+            appearanceStore.selection = savedAppearance
+            darkEngine.modeBehavior = savedBehavior
+            darkEngine.themePreset = savedPreset
+            window.overrideUserInterfaceStyle = savedWindowStyle
+        }
+
+        // Load a minimal document with color-scheme support so matchMedia reflects WKWebView's live trait.
+        webView.loadHTMLString(
+            "<!doctype html><html><head><meta name='color-scheme' content='light dark'></head><body>probe</body></html>",
+            baseURL: URL(string: "https://example.com/")
+        )
+        try await Task.sleep(for: .milliseconds(350))
+
+        let baselineSystemStyle = appearanceStore.systemUserInterfaceStyle(for: scene)
+
+        // 1. Force App Appearance = Dark while Web Dark Mode = Auto:
+        //    scene system style must NOT be corrupted by UIWindow.overrideUserInterfaceStyle,
+        //    and WKWebView must report the genuine OS style (NOT forced Dark on a Light OS!).
+        darkEngine.modeBehavior = .auto
+        darkEngine.themePreset = .obsidian
+        appearanceStore.selection = .dark
+        session.syncWebViewInterfaceStyle()
+        try await Task.sleep(for: .milliseconds(150))
+
+        XCTAssertEqual(window.overrideUserInterfaceStyle, .dark)
+        XCTAssertEqual(
+            appearanceStore.systemUserInterfaceStyle(for: scene),
+            baselineSystemStyle,
+            "UIWindow.overrideUserInterfaceStyle must never corrupt UIWindowScene's OS system appearance"
+        )
+        let autoMatchesDark = try await webView.evaluateJavaScript("window.matchMedia('(prefers-color-scheme: dark)').matches") as? Bool
+        XCTAssertEqual(
+            autoMatchesDark,
+            baselineSystemStyle == .dark,
+            "With App Appearance = Dark and Web Dark Mode = Auto, WKWebView prefers-color-scheme must match OS (\(baselineSystemStyle.rawValue)), not App Appearance"
+        )
+
+        // 2. Force App Appearance = Light while Web Dark Mode = On (Obsidian):
+        //    WKWebView must report prefers-color-scheme: dark even inside a Light window!
+        appearanceStore.selection = .light
+        darkEngine.modeBehavior = .on
+        darkEngine.themePreset = .obsidian
+        session.applyAutoWebPageDarkMode(true)
+        try await Task.sleep(for: .milliseconds(150))
+
+        XCTAssertEqual(window.overrideUserInterfaceStyle, .light)
+        let onDarkMatchesDark = try await webView.evaluateJavaScript("window.matchMedia('(prefers-color-scheme: dark)').matches") as? Bool
+        XCTAssertEqual(
+            onDarkMatchesDark,
+            true,
+            "With App Appearance = Light and Web Dark Mode = On (Obsidian), WKWebView must report prefers-color-scheme: dark"
+        )
+
+        // 3. Force App Appearance = Dark while Web Dark Mode = On (Paper):
+        //    WKWebView must report prefers-color-scheme: light even inside a Dark window!
+        appearanceStore.selection = .dark
+        darkEngine.themePreset = .paper
+        session.applyAutoWebPageDarkMode(true)
+        try await Task.sleep(for: .milliseconds(150))
+
+        let onPaperMatchesDark = try await webView.evaluateJavaScript("window.matchMedia('(prefers-color-scheme: dark)').matches") as? Bool
+        XCTAssertEqual(
+            onPaperMatchesDark,
+            false,
+            "With App Appearance = Dark and Web Dark Mode = On (Paper), WKWebView must report prefers-color-scheme: light"
+        )
+    }
+
+    #if targetEnvironment(macCatalyst)
+    @MainActor
+    func testMacTitlebarTabStripVisibilityFullWidthAndMenuCommands() async throws {
+        // 1. Verify UIApplication (always in the Mac Catalyst responder chain) responds to all menu commands.
+        XCTAssertTrue(UIApplication.shared.responds(to: #selector(UIApplication.dysprosiumHandleNewTabCommand(_:))))
+        XCTAssertTrue(UIApplication.shared.responds(to: #selector(UIApplication.dysprosiumHandleCloseTabCommand(_:))))
+        XCTAssertTrue(UIApplication.shared.responds(to: #selector(UIApplication.dysprosiumHandleNewPrivateTabCommand(_:))))
+        XCTAssertTrue(UIApplication.shared.responds(to: #selector(UIApplication.dysprosiumHandleReopenClosedTabCommand(_:))))
+
+        var receivedNewTab = false
+        var receivedCloseTab = false
+        let t1 = NotificationCenter.default.addObserver(forName: .dysprosiumMacNewTab, object: nil, queue: .main) { _ in
+            receivedNewTab = true
+        }
+        let t2 = NotificationCenter.default.addObserver(forName: .dysprosiumMacCloseTab, object: nil, queue: .main) { _ in
+            receivedCloseTab = true
+        }
+        defer {
+            NotificationCenter.default.removeObserver(t1)
+            NotificationCenter.default.removeObserver(t2)
+        }
+        UIApplication.shared.dysprosiumHandleNewTabCommand(nil)
+        UIApplication.shared.dysprosiumHandleCloseTabCommand(nil)
+        XCTAssertTrue(receivedNewTab, "Cmd+T menu action must fire dysprosiumMacNewTab notification")
+        XCTAssertTrue(receivedCloseTab, "Cmd+W menu action must fire dysprosiumMacCloseTab notification")
+
+        // 2. Attach our REAL MacTitlebarTabStripContent inside NSToolbar onto the live test host UIWindowScene!
+        let scene = try XCTUnwrap(
+            UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        )
+        let previousToolbar = scene.titlebar?.toolbar
+        defer { scene.titlebar?.toolbar = previousToolbar }
+        let window = try XCTUnwrap(scene.windows.first)
+        let coord = MacTitlebarTabStripBridge.Coordinator()
+        let store = CleanroomBrowserStore()
+        var tabSelection: RootWorkspaceView.WorkspaceTab = .browser
+        let realStripView = AnyView(
+            MacTitlebarTabStripContent(
+                browserStore: store,
+                activeWorkspaceTab: Binding(get: { tabSelection }, set: { tabSelection = $0 }),
+                onOpenTabOverview: {},
+                onNewProfile: {},
+                onManageProfiles: {}
+            )
+            .environment(\.dysprosiumTokens, DysprosiumThemeStore.shared.tokens)
+        )
+        coord.attachIfNeeded(
+            to: window,
+            tabStripView: realStripView,
+            windowWidth: window.bounds.width,
+            interfaceStyle: .unspecified
+        )
+        try await Task.sleep(for: .milliseconds(300))
+
+        let toolbar = try XCTUnwrap(scene.titlebar?.toolbar)
+        let visibleItems = toolbar.visibleItems ?? []
+        let allItems = toolbar.items
+        let uiView = (visibleItems.first as? NSUIViewToolbarItem)?.uiView
+        let itemViewFrame: CGRect = uiView?.frame ?? .zero
+        let hostedFrame: CGRect = uiView?.subviews.first?.frame ?? .zero
+
+        print("MAC_TOOLBAR_DIAG realStrip windowBounds=\(window.bounds) allItems=\(allItems.count) visibleItems=\(visibleItems.count) itemFrame=\(itemViewFrame) hostedFrame=\(hostedFrame) tabCount=\(store.tabs.count)")
+        XCTAssertEqual(visibleItems.count, 1, "Tab strip NSUIViewToolbarItem must remain visible in toolbar (not evicted to overflow!)")
+        XCTAssertGreaterThan(
+            itemViewFrame.width,
+            window.bounds.width * 0.70,
+            "Tab strip width (\(itemViewFrame.width)) must span across the titlebar of window width \(window.bounds.width)"
+        )
+        XCTAssertGreaterThan(
+            hostedFrame.width,
+            window.bounds.width * 0.70,
+            "Hosted SwiftUI MacTitlebarTabStripContent width (\(hostedFrame.width)) must fill the entire toolbar item width"
+        )
+        XCTAssertGreaterThanOrEqual(hostedFrame.height, 28)
+
+        // Verify narrow width update (e.g. user resizes window down to 540 pt) keeps item visible & fitted.
+        coord.update(tabStripView: realStripView, windowWidth: 540, interfaceStyle: .unspecified)
+        try await Task.sleep(for: .milliseconds(150))
+        let narrowVisible = toolbar.visibleItems ?? []
+        let narrowFrame = (narrowVisible.first as? NSUIViewToolbarItem)?.uiView.frame ?? .zero
+        print("MAC_TOOLBAR_DIAG narrow540 visibleItems=\(narrowVisible.count) narrowFrame=\(narrowFrame)")
+        XCTAssertEqual(narrowVisible.count, 1)
+        XCTAssertGreaterThan(narrowFrame.width, 400)
+    }
+    #endif
 }

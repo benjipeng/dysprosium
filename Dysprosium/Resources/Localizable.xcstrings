@@ -2061,6 +2061,38 @@
         }
       }
     },
+    "App Appearance" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "App Appearance"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "应用外观"
+          }
+        }
+      }
+    },
+    "App Appearance controls Dysprosium's interface independently. Web Dark Mode Auto follows system Dark Mode, and On applies the chosen web theme at all times. In-app language changes take effect immediately." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "App Appearance controls Dysprosium's interface independently. Web Dark Mode Auto follows system Dark Mode, and On applies the chosen web theme at all times. In-app language changes take effect immediately."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "应用外观独立控制 Dysprosium 界面样式。网页深色模式选择“自动”时跟随系统深色模式，“开启”时始终应用所选网页主题。应用内语言切换立即生效。"
+          }
+        }
+      }
+    },
     "App Storage" : {
       "localizations" : {
         "en" : {
@@ -3665,6 +3697,22 @@
         }
       }
     },
+    "Close Window" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Close Window"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "关闭窗口"
+          }
+        }
+      }
+    },
     "Closed tabs can be reopened from Recently Closed." : {
       "localizations" : {
         "en" : {
@@ -5139,6 +5187,22 @@
         }
       }
     },
+    "Downloads (⌥⌘L)" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Downloads (⌥⌘L)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "下载 (⌥⌘L)"
+          }
+        }
+      }
+    },
     "Downloads Vault and other profiles remain untouched." : {
       "localizations" : {
         "en" : {
@@ -5151,6 +5215,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "下载库与其他配置文件均不受影响。"
+          }
+        }
+      }
+    },
+    "Downloads › Dysprosium" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Downloads › Dysprosium"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "下载 › Dysprosium"
           }
         }
       }
@@ -5215,6 +5295,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "镝蓝"
+          }
+        }
+      }
+    },
+    "Dysprosium could not obtain write access to that folder. Please choose a writable folder in Finder or iCloud Drive." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dysprosium could not obtain write access to that folder. Please choose a writable folder in Finder or iCloud Drive."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dysprosium 无法获取该文件夹的写入权限，请在访达或 iCloud 云盘中选择一个可写文件夹。"
           }
         }
       }
@@ -5439,6 +5535,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "引擎与宿主"
+          }
+        }
+      }
+    },
+    "Engine & Host (⌘,)" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Engine & Host (⌘,)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "引擎与宿主 (⌘,)"
           }
         }
       }
@@ -5859,6 +5971,22 @@
         }
       }
     },
+    "Files left in the previous folder remain safe in Finder." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Files left in the previous folder remain safe in Finder."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "留在原文件夹中的文件仍会安全保留在访达中。"
+          }
+        }
+      }
+    },
     "Files left in the previous folder remain safe in iOS Files." : {
       "localizations" : {
         "en" : {
@@ -6015,6 +6143,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "在页面上查找"
+          }
+        }
+      }
+    },
+    "Finder › %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Finder › %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "访达 › %@"
           }
         }
       }
@@ -7173,6 +7317,22 @@
         }
       }
     },
+    "Light" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Light"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "浅色"
+          }
+        }
+      }
+    },
     "Link \"%@\"" : {
       "localizations" : {
         "en" : {
@@ -8129,6 +8289,22 @@
         }
       }
     },
+    "New Tab (⌘T)" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "New Tab (⌘T)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "新建标签页 (⌘T)"
+          }
+        }
+      }
+    },
     "New Tab in %@" : {
       "localizations" : {
         "en" : {
@@ -8173,6 +8349,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "下一个匹配项"
+          }
+        }
+      }
+    },
+    "Next Tab" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Next Tab"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "下一个标签页"
           }
         }
       }
@@ -9585,6 +9777,22 @@
         }
       }
     },
+    "Please pick a permanent folder in Finder or iCloud Drive (temporary folders cannot persist)." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Please pick a permanent folder in Finder or iCloud Drive (temporary folders cannot persist)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请在访达或 iCloud 云盘中选择永久文件夹（临时文件夹无法持久保存）。"
+          }
+        }
+      }
+    },
     "Please pick a permanent folder in On My iPhone or iCloud Drive (temporary Inbox folders cannot persist)." : {
       "localizations" : {
         "en" : {
@@ -9677,6 +9885,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "上一个匹配项"
+          }
+        }
+      }
+    },
+    "Previous Tab" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Previous Tab"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "上一个标签页"
           }
         }
       }
@@ -9799,6 +10023,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Private Start"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无痕起始页"
+          }
+        }
+      }
+    },
+    "Private Start Page" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Private Start Page"
           }
         },
         "zh-Hans" : {
@@ -10933,6 +11173,22 @@
         }
       }
     },
+    "Return to Regular Tabs" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Return to Regular Tabs"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "返回常规标签页"
+          }
+        }
+      }
+    },
     "Roll to inspect browsing history on a specific date" : {
       "localizations" : {
         "en" : {
@@ -11105,6 +11361,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "保存"
+          }
+        }
+      }
+    },
+    "Save Copy…" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Save Copy…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "存储副本…"
           }
         }
       }
@@ -11749,6 +12021,22 @@
         }
       }
     },
+    "Show in Finder" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Show in Finder"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在访达中显示"
+          }
+        }
+      }
+    },
     "Show in iOS Files" : {
       "localizations" : {
         "en" : {
@@ -12325,6 +12613,22 @@
         }
       }
     },
+    "System" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "System"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "跟随系统"
+          }
+        }
+      }
+    },
     "System Font Metrics" : {
       "localizations" : {
         "en" : {
@@ -12353,6 +12657,38 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "TLS 证书错误"
+          }
+        }
+      }
+    },
+    "Tab Overview" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tab Overview"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "标签页概览"
+          }
+        }
+      }
+    },
+    "Tab Overview (⇧⌘\\)" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tab Overview (⇧⌘\\)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "标签页概览 (⇧⌘\\)"
           }
         }
       }
@@ -14007,6 +14343,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "macOS Safari（桌面端）"
+          }
+        }
+      }
+    },
+    "macOS could not create a persistent bookmark for \"%@\"." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "macOS could not create a persistent bookmark for \"%@\"."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "macOS 无法为“%@”创建持久书签。"
           }
         }
       }

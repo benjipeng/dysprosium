@@ -147,7 +147,7 @@ struct ProfileCreationSheet: View {
     @State private var name: String = ""
     @State private var selectedSymbol: String
     @State private var selectedPalette: DysprosiumPalettePreset
-    @State private var selectedUA: BrowserUserAgentProfile = .iosSafari
+    @State private var selectedUA: BrowserUserAgentProfile = .platformDefault
     @State private var selectedSearchEngine: BrowserSearchEngine = .duckDuckGo
     @State private var customSearchTemplate: String = BrowserSearchEngine.defaultCustomTemplate
     @State private var copyFavoritesFromDefault: Bool = false

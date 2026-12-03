@@ -2,6 +2,10 @@ import SwiftUI
 
 @main
 struct DysprosiumApp: App {
+    #if targetEnvironment(macCatalyst)
+    @UIApplicationDelegateAdaptor(MacDesktopAppDelegate.self) private var macAppDelegate
+    #endif
+
     private static let isRunningUnitTests: Bool = {
         ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
     }()
@@ -16,6 +20,10 @@ struct DysprosiumApp: App {
                 DysprosiumAppRootScene()
             }
         }
+        #if targetEnvironment(macCatalyst)
+        .defaultSize(width: 1200, height: 800)
+        .windowResizability(.automatic)
+        #endif
     }
 }
 
@@ -23,6 +31,7 @@ private struct DysprosiumAppRootScene: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var scheduler = TransferScheduler()
     @State private var themeStore = DysprosiumThemeStore.shared
+    @State private var appearanceStore = DysprosiumAppAppearanceStore.shared
     @State private var languageStore = AppLanguageStore.shared
     @State private var incomingLocalPDFURL: URL?
 
@@ -31,6 +40,13 @@ private struct DysprosiumAppRootScene: View {
             .tint(themeStore.tokens.accent)
             .environment(\.dysprosiumTokens, themeStore.tokens)
             .environment(\.locale, languageStore.effectiveLocale)
+            .preferredColorScheme(appearanceStore.preferredColorScheme)
+            .onAppear {
+                appearanceStore.applyToConnectedWindows()
+            }
+            .onChange(of: appearanceStore.selection) { _, _ in
+                appearanceStore.applyToConnectedWindows()
+            }
             .onOpenURL { incomingURL in
                 if incomingURL.isFileURL && incomingURL.pathExtension.lowercased() == "pdf" {
                     incomingLocalPDFURL = incomingURL

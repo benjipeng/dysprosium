@@ -42,7 +42,11 @@ struct NativePDFChromeOverlay: View {
                     VStack(spacing: 0) {
                         pdfSearchBar
                             .frame(maxWidth: topChromeLayout.maxWidth ?? .infinity)
+                            #if targetEnvironment(macCatalyst)
+                            .padding(.top, max(desiredTopOverlayHeight, 12))
+                            #else
                             .padding(.top, topChromeLayout.top + 42)
+                            #endif
                             .padding(.leading, topChromeLayout.leading)
                             .padding(.trailing, topChromeLayout.trailing)
                             .transition(.opacity.combined(with: .move(edge: .top)))

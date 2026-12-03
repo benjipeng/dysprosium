@@ -269,9 +269,13 @@ public final class CustomSaveFolderManager {
         lastErrorMessage = nil
 
         if Self.isRejectedInboxOrTemporaryURL(pickedURL) {
+            #if targetEnvironment(macCatalyst)
+            let msg = L("Please pick a permanent folder in Finder or iCloud Drive (temporary folders cannot persist).")
+            #else
             let msg = Self.isLegacySymlinkInboxEnabled()
                 ? L("Turn off \"Fix File Picker\" in LiveContainer app settings so iOS can grant real folder access.")
                 : L("Please pick a permanent folder in On My iPhone or iCloud Drive (temporary Inbox folders cannot persist).")
+            #endif
             lastErrorMessage = msg
             return .rejected(message: msg)
         }
@@ -279,9 +283,13 @@ public final class CustomSaveFolderManager {
         let granted = pickedURL.startAccessingSecurityScopedResource()
         guard Self.verifyRealDirectoryReadWrite(at: pickedURL) else {
             if granted { pickedURL.stopAccessingSecurityScopedResource() }
+            #if targetEnvironment(macCatalyst)
+            let msg = L("Dysprosium could not obtain write access to that folder. Please choose a writable folder in Finder or iCloud Drive.")
+            #else
             let msg = Self.isLegacySymlinkInboxEnabled()
                 ? L("Folder is not writable. Disable \"Fix File Picker\" in LiveContainer app settings and try again.")
                 : L("Dysprosium could not obtain write access to that folder. Please choose a writable folder in On My iPhone or iCloud Drive.")
+            #endif
             lastErrorMessage = msg
             return .rejected(message: msg)
         }
@@ -305,7 +313,11 @@ public final class CustomSaveFolderManager {
 
         guard let bookmarkData = Self.createPersistentBookmark(for: pickedURL) else {
             if granted { pickedURL.stopAccessingSecurityScopedResource() }
+            #if targetEnvironment(macCatalyst)
+            let msg = L("macOS could not create a persistent bookmark for \"\(folderName)\".")
+            #else
             let msg = L("iOS could not create a persistent bookmark for \"\(folderName)\".")
+            #endif
             lastErrorMessage = msg
             return .rejected(message: msg)
         }
@@ -512,7 +524,11 @@ public final class CustomSaveFolderManager {
         if FileManager.default.isUbiquitousItem(at: url) || path.contains("Mobile Documents") || path.contains("com~apple~CloudDocs") {
             return L("iCloud Drive › \(name)")
         }
+        #if targetEnvironment(macCatalyst)
+        return L("Finder › \(name)")
+        #else
         return L("Files › \(name)")
+        #endif
     }
 
     public nonisolated static func localizedBreadcrumb(
@@ -531,7 +547,11 @@ public final class CustomSaveFolderManager {
         if storedBreadcrumb.hasPrefix("iCloud Drive › ") || path.contains("Mobile Documents") || path.contains("com~apple~CloudDocs") {
             return L("iCloud Drive › \(folderName)")
         }
+        #if targetEnvironment(macCatalyst)
+        return L("Finder › \(folderName)")
+        #else
         return L("Files › \(folderName)")
+        #endif
     }
 
     private nonisolated static func countVisibleRegularFiles(in dir: URL) -> Int {
@@ -569,6 +589,19 @@ public final class CustomSaveFolderManager {
     // MARK: - Persistent Bookmark Helpers (iOS & LiveContainer Parity)
 
     public nonisolated static func createPersistentBookmark(for url: URL) -> Data? {
+        // `NSURLBookmarkCreationWithSecurityScope = 1 << 11`
+        let securityScopedOption = URL.BookmarkCreationOptions(rawValue: 1 << 11)
+        #if targetEnvironment(macCatalyst)
+        // macOS App Sandbox requires security-scoped bookmarks (`com.apple.security.files.bookmarks.app-scope`)
+        // to preserve write authorization across relaunches.
+        if let data = try? url.bookmarkData(
+            options: securityScopedOption,
+            includingResourceValuesForKeys: nil,
+            relativeTo: nil
+        ), !data.isEmpty {
+            return data
+        }
+        #endif
         if let data = try? url.bookmarkData(
             options: .minimalBookmark,
             includingResourceValuesForKeys: nil,
@@ -577,9 +610,8 @@ public final class CustomSaveFolderManager {
             return data
         }
         // Fallback matching LiveContainer's `LCUtils.bookmarkForURL:` (`NSURLBookmarkCreationWithSecurityScope = 1 << 11`)
-        let securityScopedFallback = URL.BookmarkCreationOptions(rawValue: 1 << 11)
         if let data = try? url.bookmarkData(
-            options: securityScopedFallback,
+            options: securityScopedOption,
             includingResourceValuesForKeys: nil,
             relativeTo: nil
         ), !data.isEmpty {
@@ -589,6 +621,18 @@ public final class CustomSaveFolderManager {
     }
 
     public nonisolated static func resolvePersistentBookmark(_ bookmarkData: Data, isStale: inout Bool) -> URL? {
+        #if targetEnvironment(macCatalyst)
+        // `NSURLBookmarkResolutionWithSecurityScope = 1 << 10`
+        let securityScopedResolve = URL.BookmarkResolutionOptions(rawValue: 1 << 10)
+        if let url = try? URL(
+            resolvingBookmarkData: bookmarkData,
+            options: [securityScopedResolve, .withoutUI, .withoutImplicitStartAccessing],
+            relativeTo: nil,
+            bookmarkDataIsStale: &isStale
+        ) {
+            return url
+        }
+        #endif
         if let url = try? URL(
             resolvingBookmarkData: bookmarkData,
             options: [.withoutUI, .withoutImplicitStartAccessing],
@@ -783,10 +827,54 @@ struct SaveFolderPickerSheet: UIViewControllerRepresentable {
     }
 }
 
-/// Shared UI helper opening the active `downloadsDirectory` in iOS Files.app via `shareddocuments://`.
+/// Shared UI helper opening the active `downloadsDirectory` or revealing a specific file
+/// in macOS Finder (`NSWorkspace`) or iOS Files.app (`shareddocuments://`).
 @MainActor
 enum SaveFolderFilesLauncher {
+    #if targetEnvironment(macCatalyst)
+    private static func sharedNSWorkspace() -> AnyObject? {
+        guard let wsClass = NSClassFromString("NSWorkspace") else { return nil }
+        let sel = NSSelectorFromString("sharedWorkspace")
+        guard (wsClass as AnyObject).responds(to: sel),
+              let unmanaged = (wsClass as AnyObject).perform(sel) else {
+            return nil
+        }
+        return unmanaged.takeUnretainedValue()
+    }
+
+    private static func invokeSelectFile(_ fullPath: String?, rootedAt rootPath: String, on workspace: AnyObject) -> Bool {
+        let sel = NSSelectorFromString("selectFile:inFileViewerRootedAtPath:")
+        guard let cls = object_getClass(workspace),
+              let method = class_getInstanceMethod(cls, sel) else {
+            return false
+        }
+        typealias SelectFileIMP = @convention(c) (AnyObject, Selector, NSString?, NSString) -> ObjCBool
+        let fn = unsafeBitCast(method_getImplementation(method), to: SelectFileIMP.self)
+        return fn(workspace, sel, fullPath as NSString?, rootPath as NSString).boolValue
+    }
+
+    private static func invokeActivateFileViewerSelecting(_ urls: [URL], on workspace: AnyObject) {
+        let sel = NSSelectorFromString("activateFileViewerSelectingURLs:")
+        guard let cls = object_getClass(workspace),
+              let method = class_getInstanceMethod(cls, sel) else {
+            return
+        }
+        typealias ActivateIMP = @convention(c) (AnyObject, Selector, NSArray) -> Void
+        let fn = unsafeBitCast(method_getImplementation(method), to: ActivateIMP.self)
+        fn(workspace, sel, urls as NSArray)
+    }
+    #endif
+
     static func openActiveDownloadsFolder() {
+        #if targetEnvironment(macCatalyst)
+        let folderURL = LiveContainerEnvironment.downloadsDirectory
+        try? FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
+        if let workspace = sharedNSWorkspace() {
+            if !invokeSelectFile(nil, rootedAt: folderURL.path, on: workspace) {
+                invokeActivateFileViewerSelecting([folderURL], on: workspace)
+            }
+        }
+        #else
         let rawPath = LiveContainerEnvironment.downloadsDirectory.path
         let encodedPath = rawPath.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? rawPath
         let candidates: [URL] = [
@@ -801,6 +889,17 @@ enum SaveFolderFilesLauncher {
                 UIApplication.shared.open(candidates[1], options: [:], completionHandler: nil)
             }
         }
+        #endif
+    }
+
+    static func revealFile(_ fileURL: URL) {
+        #if targetEnvironment(macCatalyst)
+        if let workspace = sharedNSWorkspace() {
+            invokeActivateFileViewerSelecting([fileURL], on: workspace)
+        }
+        #else
+        openActiveDownloadsFolder()
+        #endif
     }
 }
 
@@ -828,8 +927,30 @@ struct SaveLocationRow: View {
 
     private var saveFolderManager = CustomSaveFolderManager.shared
 
+    private var showInFileManagerLabel: String {
+        #if targetEnvironment(macCatalyst)
+        return L("Show in Finder")
+        #else
+        return L("Show in iOS Files")
+        #endif
+    }
+
+    private var defaultStorageLabel: String {
+        #if targetEnvironment(macCatalyst)
+        return L("Downloads › Dysprosium")
+        #else
+        return L("App Storage")
+        #endif
+    }
+
     var body: some View {
-        if case .defaultInternal = saveFolderManager.status {
+        #if targetEnvironment(macCatalyst)
+        let useDirectPickerButton = false
+        #else
+        let useDirectPickerButton = (saveFolderManager.status == .defaultInternal)
+        #endif
+
+        if useDirectPickerButton {
             Button {
                 flow.isShowingPicker = true
             } label: {
@@ -842,7 +963,16 @@ struct SaveLocationRow: View {
             Menu {
                 switch saveFolderManager.status {
                 case .defaultInternal:
-                    EmptyView()
+                    Button {
+                        flow.isShowingPicker = true
+                    } label: {
+                        Label(L("Change Save Folder…"), systemImage: "folder.badge.gearshape")
+                    }
+                    Button {
+                        SaveFolderFilesLauncher.openActiveDownloadsFolder()
+                    } label: {
+                        Label(showInFileManagerLabel, systemImage: "folder")
+                    }
                 case .customActive:
                     Button {
                         flow.isShowingPicker = true
@@ -852,7 +982,7 @@ struct SaveLocationRow: View {
                     Button {
                         SaveFolderFilesLauncher.openActiveDownloadsFolder()
                     } label: {
-                        Label(L("Show in iOS Files"), systemImage: "folder")
+                        Label(showInFileManagerLabel, systemImage: "folder")
                     }
                     Divider()
                     Button(role: .destructive) {
@@ -861,7 +991,7 @@ struct SaveLocationRow: View {
                             flow.pendingMove = SaveFolderFlowState.PendingMove(
                                 sourceDir: src,
                                 fileCount: offer.movableFileCount,
-                                destinationName: L("App Storage"),
+                                destinationName: defaultStorageLabel,
                                 isResetToDefault: true
                             )
                         }
@@ -901,7 +1031,7 @@ struct SaveLocationRow: View {
             Group {
                 switch saveFolderManager.status {
                 case .defaultInternal:
-                    Text(L("App Storage"))
+                    Text(defaultStorageLabel)
                         .foregroundStyle(Color.secondary)
                 case .customActive(let url, let folderName, let breadcrumb):
                     Text(CustomSaveFolderManager.localizedBreadcrumb(url: url, folderName: folderName, storedBreadcrumb: breadcrumb))
@@ -988,7 +1118,11 @@ struct SaveFolderPickerFlowModifier: ViewModifier {
             } message: {
                 if let offer = flow.pendingMove {
                     if offer.isResetToDefault {
+                        #if targetEnvironment(macCatalyst)
+                        Text(L("Files left in the previous folder remain safe in Finder."))
+                        #else
                         Text(L("Files left in the previous folder remain safe in iOS Files."))
+                        #endif
                     } else {
                         Text(L("Move existing files once so everything lives in \(offer.destinationName). Left-behind files remain untouched in their previous location."))
                     }

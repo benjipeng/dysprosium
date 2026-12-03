@@ -55,9 +55,7 @@ public struct HLSStreamEngine: Sendable {
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.0 Safari/605.1.15"
 
     public static var safariUserAgent: String {
-        LiveContainerEnvironment.sharedDefaults.string(forKey: "dysprosium.browser.userAgentProfile") == "macosSafari"
-            ? macosSafariUserAgent
-            : iosSafariUserAgent
+        BrowserUserAgentProfile.persistedCurrent.userAgentString
     }
 
     private let customSession: URLSession?

@@ -95,7 +95,7 @@ public struct BrowserProfile: Identifiable, Codable, Equatable, Sendable {
         isDefault: Bool = false,
         webkitStoreID: UUID? = nil,
         fingerprintSeed: String,
-        userAgentProfile: BrowserUserAgentProfile = .iosSafari,
+        userAgentProfile: BrowserUserAgentProfile = .platformDefault,
         searchEngine: BrowserSearchEngine = .duckDuckGo,
         customSearchTemplate: String = BrowserSearchEngine.defaultCustomTemplate,
         sortOrder: Double = 100.0,

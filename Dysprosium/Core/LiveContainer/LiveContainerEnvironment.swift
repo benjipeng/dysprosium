@@ -359,7 +359,11 @@ public enum LiveContainerEnvironment {
             }
             return L("On My iPhone › LiveContainer › Dysprosium › Downloads")
         }
+        #if targetEnvironment(macCatalyst)
+        return L("Downloads › Dysprosium")
+        #else
         return L("On My iPhone › Dysprosium › Downloads")
+        #endif
     }
 
     /// Queries free storage capacity on the active downloads volume in bytes.
@@ -550,6 +554,14 @@ public enum LiveContainerEnvironment {
     }
 
     private static let cachedDefaultDownloadsDirectory: URL = {
+        #if targetEnvironment(macCatalyst)
+        if let macDownloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first {
+            let appDownloads = macDownloads.appendingPathComponent("Dysprosium", isDirectory: true)
+            if (try? FileManager.default.createDirectory(at: appDownloads, withIntermediateDirectories: true)) != nil {
+                return appDownloads
+            }
+        }
+        #endif
         ensureFilesAppVisibilityMarker()
         let guestLocalDownloads = documentsDirectory.appendingPathComponent("Downloads", isDirectory: true)
 

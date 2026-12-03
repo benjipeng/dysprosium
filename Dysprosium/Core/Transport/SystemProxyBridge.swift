@@ -65,6 +65,7 @@ public enum SystemProxyBridge {
                 let privateRanges: [(UInt32, UInt8)] = [
                     (0x7F00_0000, 8),   // 127.0.0.0/8 loopback
                     (0x0A00_0000, 8),   // 10.0.0.0/8 RFC1918
+                    (0x6440_0000, 10),  // 100.64.0.0/10 RFC6598 CGNAT / Tailscale
                     (0xAC10_0000, 12),  // 172.16.0.0/12 RFC1918 (172.16.0.0 - 172.31.255.255)
                     (0xC0A8_0000, 16),  // 192.168.0.0/16 RFC1918
                     (0xA9FE_0000, 16)   // 169.254.0.0/16 link-local
@@ -377,8 +378,142 @@ public enum SystemProxyBridge {
         guard let raw = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] else {
             return nil
         }
-        return resolveDescriptor(from: raw)
+        guard let resolved = resolveDescriptor(from: raw) else {
+            return nil
+        }
+        #if targetEnvironment(macCatalyst)
+        return resolveMacDedicatedLoopbackOverride(base: resolved)
+        #else
+        return resolved
+        #endif
     }
+
+    #if targetEnvironment(macCatalyst)
+    private static let dedicatedProxyPortDefaultsKey = "dysprosium.mac.dedicatedProxyPort"
+    private static let defaultDedicatedLoopbackPort: UInt16 = 7899
+    private static let defaultClashVergeMixedPort: UInt16 = 7897
+
+    private struct LoopbackProbeCache {
+        var port: UInt16 = 0
+        var isListening: Bool = false
+        var checkedAt: TimeInterval = 0
+    }
+
+    private static let loopbackProbeLock = OSAllocatedUnfairLock<LoopbackProbeCache>(initialState: LoopbackProbeCache())
+
+    /// On Mac Catalyst, `WKWebView` performs networking in Apple's shared system XPC service
+    /// (`com.apple.WebKit.Networking`), which cannot be matched by Dysprosium's bundle path in Clash Verge
+    /// without affecting Safari.
+    ///
+    /// Override policy:
+    /// - If `UserDefaults` key `dysprosium.mac.dedicatedProxyPort` is explicitly set (as integer or string),
+    ///   `0` disables the override and `1...65535` binds that dedicated loopback port whenever any loopback
+    ///   system proxy is active.
+    /// - Otherwise, the default Clash Verge loopback listener (`127.0.0.1:7899`) is probed ONLY when the
+    ///   active system proxy is an HTTP CONNECT loopback proxy on Clash Verge's default mixed port (`7897`),
+    ///   avoiding unintended hijacking of Charles (`8888`), Proxyman (`9090`), Burp (`8080`), or SOCKS5 proxies.
+    public static func resolveMacDedicatedLoopbackOverride(base: ProxyDescriptor) -> ProxyDescriptor {
+        resolveMacDedicatedLoopbackOverride(
+            base: base,
+            configuredRawValue: UserDefaults.standard.object(forKey: dedicatedProxyPortDefaultsKey),
+            portProbe: isLoopbackTCPPortListening
+        )
+    }
+
+    public static func resolveMacDedicatedLoopbackOverride(
+        base: ProxyDescriptor,
+        configuredRawValue: Any?,
+        portProbe: (UInt16) -> Bool
+    ) -> ProxyDescriptor {
+        guard isLoopbackHost(base.host) else { return base }
+
+        let targetPort: UInt16
+        if let configuredRawValue {
+            let parsedInt: Int? = {
+                if let num = configuredRawValue as? NSNumber {
+                    return num.intValue
+                }
+                if let str = configuredRawValue as? String {
+                    return Int(str.trimmingCharacters(in: .whitespacesAndNewlines))
+                }
+                return nil
+            }()
+            guard let raw = parsedInt, raw >= 1, raw <= 65535 else {
+                return base
+            }
+            targetPort = UInt16(raw)
+        } else {
+            guard base.kind == .httpConnect, base.port == defaultClashVergeMixedPort else {
+                return base
+            }
+            targetPort = defaultDedicatedLoopbackPort
+        }
+
+        guard targetPort != base.port else { return base }
+        guard portProbe(targetPort) else { return base }
+
+        return ProxyDescriptor(
+            kind: .httpConnect,
+            host: "127.0.0.1",
+            port: targetPort,
+            excludedDomains: base.excludedDomains,
+            excludedCIDRs: base.excludedCIDRs,
+            excludeSimpleHostnames: base.excludeSimpleHostnames
+        )
+    }
+
+    private static func isLoopbackTCPPortListening(_ port: UInt16) -> Bool {
+        let now = Date.timeIntervalSinceReferenceDate
+        let cached: Bool? = loopbackProbeLock.withLock { state in
+            if state.port == port && (now - state.checkedAt) < 5.0 {
+                return state.isListening
+            }
+            return nil
+        }
+        if let cached { return cached }
+
+        let listening = probeLoopbackTCPPort(port)
+        loopbackProbeLock.withLock { state in
+            state.port = port
+            state.isListening = listening
+            state.checkedAt = now
+        }
+        return listening
+    }
+
+    private static func probeLoopbackTCPPort(_ port: UInt16) -> Bool {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { Darwin.close(fd) }
+
+        let flags = Darwin.fcntl(fd, F_GETFL, 0)
+        if flags >= 0 {
+            _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        }
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+
+        let rc = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.connect(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        if rc == 0 { return true }
+        guard errno == EINPROGRESS else { return false }
+
+        var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+        guard Darwin.poll(&pfd, 1, 25) > 0 else { return false }
+
+        var soError: Int32 = 0
+        var len = socklen_t(MemoryLayout<Int32>.size)
+        guard Darwin.getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &len) == 0 else { return false }
+        return soError == 0
+    }
+    #endif
 
     public static func makeProxyConfigurations(for descriptor: ProxyDescriptor? = currentDescriptor()) -> [ProxyConfiguration] {
         guard let descriptor,

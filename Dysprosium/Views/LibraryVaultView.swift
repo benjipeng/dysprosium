@@ -942,7 +942,7 @@ struct LibraryVaultView: View {
                     isEmbeddedInSplit: isEmbedded,
                     onOpen: { openEntry(entry) },
                     onRename: { beginRename(entry) },
-                    onOpenInFiles: { SaveFolderFilesLauncher.openActiveDownloadsFolder() },
+                    onOpenInFiles: { SaveFolderFilesLauncher.revealFile(entry.fileURL) },
                     onRemoveLocalKeepingHistory: trackedJob != nil ? {
                         removeLocalFileKeepingHistory(entry)
                     } : nil
@@ -1287,8 +1287,13 @@ private struct VaultFileInspectorView: View {
                 Button {
                     exportingFileItem = ExportableFileItem(url: entry.fileURL)
                 } label: {
+                    #if targetEnvironment(macCatalyst)
+                    Label(L("Save Copy…"), systemImage: "folder.badge.plus")
+                        .symbolRenderingMode(.monochrome)
+                    #else
                     Label(L("Export to Files…"), systemImage: "folder.badge.plus")
                         .symbolRenderingMode(.monochrome)
+                    #endif
                 }
                 .accessibilityIdentifier("vault-inspector-export-to-files-button")
 
@@ -1304,8 +1309,13 @@ private struct VaultFileInspectorView: View {
 
                 if LiveContainerEnvironment.isDownloadsDirectoryVisibleInFiles {
                     Button(action: onOpenInFiles) {
+                        #if targetEnvironment(macCatalyst)
+                        Label(L("Show in Finder"), systemImage: "folder")
+                            .symbolRenderingMode(.monochrome)
+                        #else
                         Label(L("Show in iOS Files"), systemImage: "folder")
                             .symbolRenderingMode(.monochrome)
+                        #endif
                     }
                 }
 

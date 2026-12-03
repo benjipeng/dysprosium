@@ -1977,7 +1977,7 @@ final class RangeEngineTests: XCTestCase {
             "SOCKSEnable": 1,
             "SOCKSProxy": "127.0.0.1",
             "SOCKSPort": 7897,
-            "ExceptionsList": ["127.0.0.1", "192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12", "localhost", "*.local", "*.example.internal", "<local>"]
+            "ExceptionsList": ["127.0.0.1", "192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12", "100.64.0.0/10", "fd7a:115c:a1e0::/48", "localhost", "*.local", "*.ts.net", "*.example.internal", "<local>"]
         ]
         let desc = try XCTUnwrap(SystemProxyBridge.resolveDescriptor(from: macClashSettings))
         XCTAssertEqual(desc.kind, .httpConnect)
@@ -1986,17 +1986,21 @@ final class RangeEngineTests: XCTestCase {
         XCTAssertTrue(desc.excludedDomains.contains("127.0.0.1"))
         XCTAssertTrue(desc.excludedDomains.contains("localhost"))
         XCTAssertTrue(desc.excludedDomains.contains("local"))
+        XCTAssertTrue(desc.excludedDomains.contains("ts.net"))
         XCTAssertTrue(desc.excludedDomains.contains("example.internal"))
         XCTAssertFalse(desc.excludedDomains.contains("<local>"))
         XCTAssertTrue(desc.excludeSimpleHostnames)
-        XCTAssertEqual(desc.excludedCIDRs.count, 3)
+        XCTAssertEqual(desc.excludedCIDRs.count, 5)
 
-        // Exact IPv4 CIDR bitmask bypass evaluation (RFC1918 & <local> bypass; public 172.2.x.x does NOT).
+        // Exact IPv4/IPv6 CIDR bitmask bypass evaluation (RFC1918, Tailscale CGNAT/ULA & <local> bypass; public IPs do NOT).
         XCTAssertTrue(desc.shouldBypass(url: URL(string: "http://192.168.1.42/clip.mp4")!))
         XCTAssertTrue(desc.shouldBypass(url: URL(string: "http://10.4.5.6/clip.mp4")!))
         XCTAssertTrue(desc.shouldBypass(url: URL(string: "http://172.20.1.5/clip.mp4")!))
+        XCTAssertTrue(desc.shouldBypass(url: URL(string: "http://100.88.1.2/clip.mp4")!))
+        XCTAssertTrue(desc.shouldBypass(url: URL(string: "http://[fd7a:115c:a1e0::1]/clip.mp4")!))
         XCTAssertTrue(desc.shouldBypass(url: URL(string: "http://nas/clip.mp4")!))
         XCTAssertFalse(desc.shouldBypass(url: URL(string: "https://172.2.1.5/clip.mp4")!))
+        XCTAssertFalse(desc.shouldBypass(url: URL(string: "https://100.63.1.5/clip.mp4")!))
         XCTAssertFalse(desc.shouldBypass(url: URL(string: "https://cdn.example.test/clip.mp4")!))
 
         let configs = SystemProxyBridge.makeProxyConfigurations(for: desc)

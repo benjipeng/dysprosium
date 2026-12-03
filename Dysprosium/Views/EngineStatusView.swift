@@ -19,6 +19,7 @@ struct EngineStatusView: View {
     private var saveFolderManager = CustomSaveFolderManager.shared
     @Bindable private var fingerprintShield = FingerprintShieldEngine.shared
     @Bindable private var languageStore = AppLanguageStore.shared
+    @Bindable private var appAppearanceStore = DysprosiumAppAppearanceStore.shared
 
     var body: some View {
         List {
@@ -34,6 +35,21 @@ struct EngineStatusView: View {
                 )
 
                 HStack(spacing: 12) {
+                    Text(L("App Appearance"))
+                        .font(.subheadline.weight(.medium))
+                    Spacer(minLength: 8)
+                    Picker(L("App Appearance"), selection: $appAppearanceStore.selection) {
+                        ForEach(DysprosiumAppAppearance.allCases) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 190)
+                    .accessibilityIdentifier("engine-app-appearance-picker")
+                }
+
+                HStack(spacing: 12) {
                     Text(L("Web Dark Mode"))
                         .font(.subheadline.weight(.medium))
                     Spacer(minLength: 8)
@@ -44,7 +60,7 @@ struct EngineStatusView: View {
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
-                    .frame(maxWidth: 196)
+                    .frame(width: 190)
                     .accessibilityIdentifier("engine-web-dark-mode-picker")
                 }
 
@@ -62,7 +78,7 @@ struct EngineStatusView: View {
             } header: {
                 Text(L("Appearance"))
             } footer: {
-                Text(L("Auto adapts light-only websites when iOS is in Dark Mode; On applies the chosen web theme at all times. In-app language changes take effect immediately."))
+                Text(L("App Appearance controls Dysprosium's interface independently. Web Dark Mode Auto follows system Dark Mode, and On applies the chosen web theme at all times. In-app language changes take effect immediately."))
             }
 
             Section {

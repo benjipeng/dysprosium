@@ -25,6 +25,8 @@ struct CleanroomBrowserWorkspaceView: View {
     let onJumpToTransfer: (UUID?) -> Void
     let onOpenDownloadsTab: () -> Void
     var onImmersiveHiddenChange: (Bool) -> Void = { _ in }
+    var isWorkspaceVisible: Bool = true
+    var onRequestActivateBrowser: (() -> Void)? = nil
 
     @State private var addressInput: String = ""
     @State private var isAddressEditing: Bool = false
@@ -90,214 +92,11 @@ struct CleanroomBrowserWorkspaceView: View {
             && session.lastBlockedPopupURL == nil
             && activeToastBanner == nil
 
-        GeometryReader { proxy in
-            let metrics = DuoViewportMetrics(proxy: proxy)
-            let topChromeLayout = BrowserTopChromeLayout.resolve(
-                metrics: metrics,
-                verticalBarEdge: duoVerticalBarEdge,
-                windowTopSafeAreaInset: Self.currentWindowTopSafeAreaInset()
-            )
-            let chromeMaxWidth = topChromeLayout.maxWidth
-            let expandedTopBandHeight = topChromeLayout.top + 36 + 6 + (showClipboardBanner ? 42 : 0)
-
-            ZStack(alignment: .topLeading) {
-                // Z = 0: Full-bleed surface matching the active PDF mode, live webpage, or Start Page canvas
-                Group {
-                    if session.activePDF != nil {
-                        Color(uiColor: browserStore.pdfAppearanceMode.canvasUIColor)
-                    } else if isStartPageVisible {
-                        Color(.systemGroupedBackground)
-                    } else if let sampled = session.pageCanvasColor {
-                        Color(uiColor: sampled)
-                    } else {
-                        Color(.systemBackground)
-                    }
-                }
-                .ignoresSafeArea(.all)
-
-                // Z = 0: Single edge-to-edge native scroll host (`NativePDFHost` or `NativeWebKitHost`).
-                // Mutually exclusive mounting guarantees `UITabBarController`'s `.tabBarMinimizeBehavior(.onScrollDown)`
-                // always binds to the active `UIScrollView` with zero competing sibling controller and zero bottom seam.
-                if let activePDF = session.activePDF, !activePDF.isLocked {
-                    let pdfLayoutConfig = PDFDuoLayoutConfiguration.resolve(
-                        viewportSize: metrics.size,
-                        verticalHingeRect: metrics.verticalHingeRect,
-                        preference: browserStore.pdfDisplayLayoutMode,
-                        pageCount: activePDF.pageCount
-                    )
-                    NativePDFHost(
-                        pdfDoc: activePDF,
-                        appearanceMode: browserStore.pdfAppearanceMode,
-                        layoutConfig: pdfLayoutConfig,
-                        desiredTopOverlayHeight: measuredTopOverlayHeight,
-                        collapseModel: chromeCollapse,
-                        allowScrollCollapse: allowScrollCollapse && !activePDF.isSearchVisible,
-                        onOpenExternalLink: { linkURL in
-                            dismissOmniboxFocus()
-                            addressInput = linkURL.absoluteString
-                            session.openURLFromPDF(linkURL)
-                        }
-                    )
-                    .ignoresSafeArea(edges: [.top, .bottom])
-                    .accessibilityIdentifier("native-pdf-viewport")
-                } else {
-                    NativeWebKitHost(
-                        webView: isStartPageVisible ? session.liveWebViewIfLoaded : session.webView,
-                        desiredTopOverlayHeight: measuredTopOverlayHeight,
-                        collapseModel: chromeCollapse,
-                        allowScrollCollapse: allowScrollCollapse && session.activePDF == nil,
-                        isScrollViewActive: !isStartPageVisible && session.activePDF == nil
-                    )
-                    .ignoresSafeArea(edges: [.top, .bottom])
-                    .opacity((isStartPageVisible || session.activePDF != nil) ? 0 : 1)
-                    .allowsHitTesting(!isStartPageVisible && session.activePDF == nil)
-                }
-
-                // Z = 0.5: Safe-area-respecting native `PDFKit` chrome overlay (unlock card, floating search bar,
-                // floating Liquid Glass bottom reader pill docked above the bottom tab bar, and Navigator sheet).
-                if let activePDF = session.activePDF {
-                    NativePDFChromeOverlay(
-                        pdfDoc: activePDF,
-                        metrics: metrics,
-                        topChromeLayout: topChromeLayout,
-                        desiredTopOverlayHeight: measuredTopOverlayHeight,
-                        collapseModel: chromeCollapse,
-                        allowScrollCollapse: allowScrollCollapse,
-                        appearanceMode: $browserStore.pdfAppearanceMode,
-                        displayLayoutMode: $browserStore.pdfDisplayLayoutMode,
-                        onSaveToVault: {
-                            saveActivePDFToVault()
-                        },
-                        onRevealInVault: {
-                            onOpenDownloadsTab()
-                        },
-                        onShareOriginalPDF: {
-                            activeSharePayload = BrowserSharePayload(items: [activePDF.localFileURL])
-                        }
-                    )
-                }
-
-                if isStartPageVisible {
-                    BrowserStartPageView(
-                        browserStore: browserStore,
-                        topContentMargin: measuredTopOverlayHeight,
-                        onSelectURL: { targetURL in
-                            dismissOmniboxFocus()
-                            addressInput = targetURL
-                            session.load(urlString: targetURL)
-                        }
-                    )
-                } else if let loadError = session.lastLoadError, !session.isLoading {
-                    ContentUnavailableView {
-                        Label(
-                            loadError.isTLSFailure ? L("Secure Connection Failed") : L("Page Failed to Load"),
-                            systemImage: loadError.isTLSFailure ? "lock.trianglebadge.exclamationmark" : "wifi.exclamationmark"
-                        )
-                    } description: {
-                        Text(loadError.localizedDescription)
-                    } actions: {
-                        Button(L("Try Again")) {
-                            session.retryLastFailedLoad()
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .buttonBorderShape(.capsule)
-                    }
-                    .padding(.top, measuredTopOverlayHeight)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(Color(.systemGroupedBackground))
-                }
-
-                // Z = 1: Single persistent Liquid Glass top chrome overlay.
-                // Isolated in `BrowserFloatingTopChromeOverlay` so continuous 120 Hz scroll progress
-                // never invalidates `CleanroomBrowserWorkspaceView.body`, WebKitHost, or sheets.
-                BrowserFloatingTopChromeOverlay(
-                    collapseModel: chromeCollapse,
-                    allowScrollCollapse: allowScrollCollapse,
-                    viewportWidth: proxy.size.width,
-                    layout: topChromeLayout,
-                    isVerticalRailActive: isVerticalRailActive,
-                    hasBackButton: !isVerticalRailActive && session.canGoBack,
-                    trailingClusterWidth: Self.horizontalTrailingCapsuleWidth,
-                    compactDomainTitle: session.displayHost,
-                    isPrivate: session.isPrivate,
-                    isInsecureHTTP: !session.isSecureConnection && session.currentURL?.scheme?.lowercased() == "http",
-                    profileSymbolName: (browserStore.isMultiProfileEnabled && !session.isPrivate)
-                        ? browserStore.activeProfile.symbolName
-                        : nil,
-                    profileAccent: tokens.accent,
-                    privateAccent: tokens.privateAccent,
-                    warningTint: tokens.statusWarning,
-                    glassIconPrimary: tokens.glassIconPrimary,
-                    progressAccent: session.isPrivate ? tokens.privateAccent : tokens.accent,
-                    session: session,
-                    canSwipeSwitchTabs: canSwipeSwitchTabs,
-                    onSwipeTabDelta: { delta in
-                        withAnimation(.snappy(duration: 0.2)) {
-                            browserStore.switchToAdjacentTab(delta: delta)
-                        }
-                    },
-                    onExpandFromPill: {
-                        chromeCollapse.setExternalProgress(0, animated: true)
-                    },
-                    omniboxExpandedContent: {
-                        omniboxExpandedInnerContent
-                    },
-                    backButtonContent: {
-                        horizontalBackButton
-                    },
-                    trailingCapsuleContent: {
-                        compactHorizontalTrailingCapsule
-                    }
-                )
-
-                // Transient banners & omnibox autocomplete anchored cleanly below the expanded top bar height.
-                VStack(spacing: 6) {
-                    if showClipboardBanner {
-                        clipboardSuggestionBanner
-                            .frame(maxWidth: chromeMaxWidth ?? .infinity)
-                    }
-
-                    if isAddressEditing, !omniboxSuggestions.isEmpty {
-                        omniboxAutocompleteDropdown
-                            .frame(maxWidth: chromeMaxWidth ?? .infinity)
-                            .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
-                    }
-
-                    if let blockedURL = session.lastBlockedPopupURL {
-                        popupBlockedBanner(for: blockedURL)
-                            .frame(maxWidth: chromeMaxWidth ?? .infinity)
-                            .transition(.opacity.combined(with: .move(edge: .top)))
-                    }
-
-                    if let toast = activeToastBanner {
-                        toastBannerView(toast)
-                            .frame(maxWidth: chromeMaxWidth ?? .infinity)
-                            .transition(.opacity.combined(with: .move(edge: .top)))
-                    }
-                }
-                .padding(.top, topChromeLayout.top + 36 + 6)
-                .padding(.leading, topChromeLayout.leading)
-                .padding(.trailing, topChromeLayout.trailing)
-                .frame(maxWidth: .infinity, alignment: .top)
-                .animation(.snappy(duration: 0.2), value: omniboxSuggestions.count)
-                .animation(.snappy(duration: 0.2), value: session.lastBlockedPopupURL != nil)
-                .animation(.snappy(duration: 0.2), value: activeToastBanner?.id)
-            }
-            .onAppear {
-                if abs(measuredTopOverlayHeight - expandedTopBandHeight) > 0.5 {
-                    measuredTopOverlayHeight = expandedTopBandHeight
-                }
-            }
-            .onChange(of: expandedTopBandHeight) { _, newHeight in
-                if abs(measuredTopOverlayHeight - newHeight) > 0.5 {
-                    measuredTopOverlayHeight = newHeight
-                }
-            }
-        }
-        // INVARIANT: Keep `.ignoresSafeArea(.container, edges: .top)` so iPhone Duo Inner Portrait (`safeAreaInsets.top == 82`)
-        // places the floating top chrome INSIDE the 82 pt top band beside the corner clock/Wi-Fi ring (`occlusion(525, 0, 144×82)`).
-        // Non-Duo devices clear their status bar via `BrowserTopChromeLayout.resolve(windowTopSafeAreaInset:)`.
-        .ignoresSafeArea(.container, edges: .top)
+        platformBrowserViewport(
+            isVerticalRailActive: isVerticalRailActive,
+            showClipboardBanner: showClipboardBanner,
+            allowScrollCollapse: allowScrollCollapse
+        )
         .background {
             keyboardShortcutsLayer
         }
@@ -638,6 +437,226 @@ struct CleanroomBrowserWorkspaceView: View {
         }
     }
 
+    @ViewBuilder
+    private func platformBrowserViewport(
+        isVerticalRailActive: Bool,
+        showClipboardBanner: Bool,
+        allowScrollCollapse: Bool
+    ) -> some View {
+        #if targetEnvironment(macCatalyst)
+        macDesktopWorkspaceContent(showClipboardBanner: showClipboardBanner)
+        #else
+        GeometryReader { proxy in
+            let metrics = DuoViewportMetrics(proxy: proxy)
+            let topChromeLayout = BrowserTopChromeLayout.resolve(
+                metrics: metrics,
+                verticalBarEdge: duoVerticalBarEdge,
+                windowTopSafeAreaInset: Self.currentWindowTopSafeAreaInset()
+            )
+            let chromeMaxWidth = topChromeLayout.maxWidth
+            let expandedTopBandHeight = topChromeLayout.top + 36 + 6 + (showClipboardBanner ? 42 : 0)
+
+            ZStack(alignment: .topLeading) {
+                // Z = 0: Full-bleed surface matching the active PDF mode, live webpage, or Start Page canvas
+                Group {
+                    if session.activePDF != nil {
+                        Color(uiColor: browserStore.pdfAppearanceMode.canvasUIColor)
+                    } else if isStartPageVisible {
+                        Color(.systemGroupedBackground)
+                    } else if let sampled = session.pageCanvasColor {
+                        Color(uiColor: sampled)
+                    } else {
+                        Color(.systemBackground)
+                    }
+                }
+                .ignoresSafeArea(.all)
+
+                // Z = 0: Single edge-to-edge native scroll host (`NativePDFHost` or `NativeWebKitHost`).
+                // Mutually exclusive mounting guarantees `UITabBarController`'s `.tabBarMinimizeBehavior(.onScrollDown)`
+                // always binds to the active `UIScrollView` with zero competing sibling controller and zero bottom seam.
+                if let activePDF = session.activePDF, !activePDF.isLocked {
+                    let pdfLayoutConfig = PDFDuoLayoutConfiguration.resolve(
+                        viewportSize: metrics.size,
+                        verticalHingeRect: metrics.verticalHingeRect,
+                        preference: browserStore.pdfDisplayLayoutMode,
+                        pageCount: activePDF.pageCount
+                    )
+                    NativePDFHost(
+                        pdfDoc: activePDF,
+                        appearanceMode: browserStore.pdfAppearanceMode,
+                        layoutConfig: pdfLayoutConfig,
+                        desiredTopOverlayHeight: measuredTopOverlayHeight,
+                        collapseModel: chromeCollapse,
+                        allowScrollCollapse: allowScrollCollapse && !activePDF.isSearchVisible,
+                        onOpenExternalLink: { linkURL in
+                            dismissOmniboxFocus()
+                            addressInput = linkURL.absoluteString
+                            session.openURLFromPDF(linkURL)
+                        }
+                    )
+                    .ignoresSafeArea(edges: [.top, .bottom])
+                    .accessibilityIdentifier("native-pdf-viewport")
+                } else {
+                    NativeWebKitHost(
+                        webView: isStartPageVisible ? session.liveWebViewIfLoaded : session.webView,
+                        desiredTopOverlayHeight: measuredTopOverlayHeight,
+                        collapseModel: chromeCollapse,
+                        allowScrollCollapse: allowScrollCollapse && session.activePDF == nil,
+                        isScrollViewActive: !isStartPageVisible && session.activePDF == nil
+                    )
+                    .ignoresSafeArea(edges: [.top, .bottom])
+                    .opacity((isStartPageVisible || session.activePDF != nil) ? 0 : 1)
+                    .allowsHitTesting(!isStartPageVisible && session.activePDF == nil)
+                }
+
+                // Z = 0.5: Safe-area-respecting native `PDFKit` chrome overlay (unlock card, floating search bar,
+                // floating Liquid Glass bottom reader pill docked above the bottom tab bar, and Navigator sheet).
+                if let activePDF = session.activePDF {
+                    NativePDFChromeOverlay(
+                        pdfDoc: activePDF,
+                        metrics: metrics,
+                        topChromeLayout: topChromeLayout,
+                        desiredTopOverlayHeight: measuredTopOverlayHeight,
+                        collapseModel: chromeCollapse,
+                        allowScrollCollapse: allowScrollCollapse,
+                        appearanceMode: $browserStore.pdfAppearanceMode,
+                        displayLayoutMode: $browserStore.pdfDisplayLayoutMode,
+                        onSaveToVault: {
+                            saveActivePDFToVault()
+                        },
+                        onRevealInVault: {
+                            onOpenDownloadsTab()
+                        },
+                        onShareOriginalPDF: {
+                            activeSharePayload = BrowserSharePayload(items: [activePDF.localFileURL])
+                        }
+                    )
+                }
+
+                if isStartPageVisible {
+                    BrowserStartPageView(
+                        browserStore: browserStore,
+                        topContentMargin: measuredTopOverlayHeight,
+                        onSelectURL: { targetURL in
+                            dismissOmniboxFocus()
+                            addressInput = targetURL
+                            session.load(urlString: targetURL)
+                        }
+                    )
+                } else if let loadError = session.lastLoadError, !session.isLoading {
+                    ContentUnavailableView {
+                        Label(
+                            loadError.isTLSFailure ? L("Secure Connection Failed") : L("Page Failed to Load"),
+                            systemImage: loadError.isTLSFailure ? "lock.trianglebadge.exclamationmark" : "wifi.exclamationmark"
+                        )
+                    } description: {
+                        Text(loadError.localizedDescription)
+                    } actions: {
+                        Button(L("Try Again")) {
+                            session.retryLastFailedLoad()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .buttonBorderShape(.capsule)
+                    }
+                    .padding(.top, measuredTopOverlayHeight)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color(.systemGroupedBackground))
+                }
+
+                // Z = 1: Single persistent Liquid Glass top chrome overlay.
+                // Isolated in `BrowserFloatingTopChromeOverlay` so continuous 120 Hz scroll progress
+                // never invalidates `CleanroomBrowserWorkspaceView.body`, WebKitHost, or sheets.
+                BrowserFloatingTopChromeOverlay(
+                    collapseModel: chromeCollapse,
+                    allowScrollCollapse: allowScrollCollapse,
+                    viewportWidth: proxy.size.width,
+                    layout: topChromeLayout,
+                    isVerticalRailActive: isVerticalRailActive,
+                    hasBackButton: !isVerticalRailActive && session.canGoBack,
+                    trailingClusterWidth: Self.horizontalTrailingCapsuleWidth,
+                    compactDomainTitle: session.displayHost,
+                    isPrivate: session.isPrivate,
+                    isInsecureHTTP: !session.isSecureConnection && session.currentURL?.scheme?.lowercased() == "http",
+                    profileSymbolName: (browserStore.isMultiProfileEnabled && !session.isPrivate)
+                        ? browserStore.activeProfile.symbolName
+                        : nil,
+                    profileAccent: tokens.accent,
+                    privateAccent: tokens.privateAccent,
+                    warningTint: tokens.statusWarning,
+                    glassIconPrimary: tokens.glassIconPrimary,
+                    progressAccent: session.isPrivate ? tokens.privateAccent : tokens.accent,
+                    session: session,
+                    canSwipeSwitchTabs: canSwipeSwitchTabs,
+                    onSwipeTabDelta: { delta in
+                        withAnimation(.snappy(duration: 0.2)) {
+                            browserStore.switchToAdjacentTab(delta: delta)
+                        }
+                    },
+                    onExpandFromPill: {
+                        chromeCollapse.setExternalProgress(0, animated: true)
+                    },
+                    omniboxExpandedContent: {
+                        omniboxExpandedInnerContent
+                    },
+                    backButtonContent: {
+                        horizontalBackButton
+                    },
+                    trailingCapsuleContent: {
+                        compactHorizontalTrailingCapsule
+                    }
+                )
+
+                // Transient banners & omnibox autocomplete anchored cleanly below the expanded top bar height.
+                VStack(spacing: 6) {
+                    if showClipboardBanner {
+                        clipboardSuggestionBanner
+                            .frame(maxWidth: chromeMaxWidth ?? .infinity)
+                    }
+
+                    if isAddressEditing, !omniboxSuggestions.isEmpty {
+                        omniboxAutocompleteDropdown
+                            .frame(maxWidth: chromeMaxWidth ?? .infinity)
+                            .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
+                    }
+
+                    if let blockedURL = session.lastBlockedPopupURL {
+                        popupBlockedBanner(for: blockedURL)
+                            .frame(maxWidth: chromeMaxWidth ?? .infinity)
+                            .transition(.opacity.combined(with: .move(edge: .top)))
+                    }
+
+                    if let toast = activeToastBanner {
+                        toastBannerView(toast)
+                            .frame(maxWidth: chromeMaxWidth ?? .infinity)
+                            .transition(.opacity.combined(with: .move(edge: .top)))
+                    }
+                }
+                .padding(.top, topChromeLayout.top + 36 + 6)
+                .padding(.leading, topChromeLayout.leading)
+                .padding(.trailing, topChromeLayout.trailing)
+                .frame(maxWidth: .infinity, alignment: .top)
+                .animation(.snappy(duration: 0.2), value: omniboxSuggestions.count)
+                .animation(.snappy(duration: 0.2), value: session.lastBlockedPopupURL != nil)
+                .animation(.snappy(duration: 0.2), value: activeToastBanner?.id)
+            }
+            .onAppear {
+                if abs(measuredTopOverlayHeight - expandedTopBandHeight) > 0.5 {
+                    measuredTopOverlayHeight = expandedTopBandHeight
+                }
+            }
+            .onChange(of: expandedTopBandHeight) { _, newHeight in
+                if abs(measuredTopOverlayHeight - newHeight) > 0.5 {
+                    measuredTopOverlayHeight = newHeight
+                }
+            }
+        }
+        // INVARIANT: Keep `.ignoresSafeArea(.container, edges: .top)` so iPhone Duo Inner Portrait (`safeAreaInsets.top == 82`)
+        // places the floating top chrome INSIDE the 82 pt top band beside the corner clock/Wi-Fi ring (`occlusion(525, 0, 144×82)`).
+        // Non-Duo devices clear their status bar via `BrowserTopChromeLayout.resolve(windowTopSafeAreaInset:)`.
+        .ignoresSafeArea(.container, edges: .top)
+        #endif
+    }
+
     private static func currentWindowTopSafeAreaInset() -> CGFloat {
         for scene in UIApplication.shared.connectedScenes {
             guard let windowScene = scene as? UIWindowScene,
@@ -656,6 +675,309 @@ struct CleanroomBrowserWorkspaceView: View {
             addressInput = session.omniboxDisplayText
         }
     }
+
+    #if targetEnvironment(macCatalyst)
+    // MARK: - Dedicated macOS Catalyst Single-Row Desktop Browser Shell
+
+    @ViewBuilder
+    private func macDesktopWorkspaceContent(showClipboardBanner: Bool) -> some View {
+        VStack(spacing: 0) {
+            macDesktopNavigationBar
+
+            Rectangle()
+                .fill(Color(.separator).opacity(0.45))
+                .frame(height: 0.5)
+
+            GeometryReader { proxy in
+                let metrics = DuoViewportMetrics(proxy: proxy)
+                let macTopLayout = BrowserTopChromeLayout.resolve(
+                    metrics: metrics,
+                    verticalBarEdge: .none,
+                    windowTopSafeAreaInset: 0
+                )
+
+                ZStack(alignment: .top) {
+                    Group {
+                        if session.activePDF != nil {
+                            Color(uiColor: browserStore.pdfAppearanceMode.canvasUIColor)
+                        } else if isStartPageVisible {
+                            Color(.systemGroupedBackground)
+                        } else if let sampled = session.pageCanvasColor {
+                            Color(uiColor: sampled)
+                        } else {
+                            Color(.systemBackground)
+                        }
+                    }
+                    .ignoresSafeArea(edges: .bottom)
+
+                    if let activePDF = session.activePDF, !activePDF.isLocked {
+                        let pdfLayoutConfig = PDFDuoLayoutConfiguration.resolve(
+                            viewportSize: metrics.size,
+                            verticalHingeRect: nil,
+                            preference: browserStore.pdfDisplayLayoutMode,
+                            pageCount: activePDF.pageCount
+                        )
+                        NativePDFHost(
+                            pdfDoc: activePDF,
+                            appearanceMode: browserStore.pdfAppearanceMode,
+                            layoutConfig: pdfLayoutConfig,
+                            desiredTopOverlayHeight: 0,
+                            collapseModel: chromeCollapse,
+                            allowScrollCollapse: false,
+                            onOpenExternalLink: { linkURL in
+                                dismissOmniboxFocus()
+                                addressInput = linkURL.absoluteString
+                                session.openURLFromPDF(linkURL)
+                            }
+                        )
+                        .ignoresSafeArea(edges: .bottom)
+                        .accessibilityIdentifier("native-pdf-viewport")
+                    } else {
+                        NativeWebKitHost(
+                            webView: isStartPageVisible ? session.liveWebViewIfLoaded : session.webView,
+                            desiredTopOverlayHeight: 0,
+                            collapseModel: chromeCollapse,
+                            allowScrollCollapse: false,
+                            isScrollViewActive: !isStartPageVisible && session.activePDF == nil
+                        )
+                        .ignoresSafeArea(edges: .bottom)
+                        .opacity((isStartPageVisible || session.activePDF != nil) ? 0 : 1)
+                        .allowsHitTesting(!isStartPageVisible && session.activePDF == nil)
+                    }
+
+                    if let activePDF = session.activePDF {
+                        NativePDFChromeOverlay(
+                            pdfDoc: activePDF,
+                            metrics: metrics,
+                            topChromeLayout: macTopLayout,
+                            desiredTopOverlayHeight: 12,
+                            collapseModel: chromeCollapse,
+                            allowScrollCollapse: false,
+                            appearanceMode: $browserStore.pdfAppearanceMode,
+                            displayLayoutMode: $browserStore.pdfDisplayLayoutMode,
+                            onSaveToVault: {
+                                saveActivePDFToVault()
+                            },
+                            onRevealInVault: {
+                                onOpenDownloadsTab()
+                            },
+                            onShareOriginalPDF: {
+                                activeSharePayload = BrowserSharePayload(items: [activePDF.localFileURL])
+                            }
+                        )
+                    }
+
+                    if isStartPageVisible {
+                        BrowserStartPageView(
+                            browserStore: browserStore,
+                            topContentMargin: 16,
+                            onSelectURL: { targetURL in
+                                dismissOmniboxFocus()
+                                addressInput = targetURL
+                                session.load(urlString: targetURL)
+                            }
+                        )
+                    } else if let loadError = session.lastLoadError, !session.isLoading {
+                        ContentUnavailableView {
+                            Label(
+                                loadError.isTLSFailure ? L("Secure Connection Failed") : L("Page Failed to Load"),
+                                systemImage: loadError.isTLSFailure ? "lock.trianglebadge.exclamationmark" : "wifi.exclamationmark"
+                            )
+                        } description: {
+                            Text(loadError.localizedDescription)
+                        } actions: {
+                            Button(L("Try Again")) {
+                                session.retryLastFailedLoad()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .buttonBorderShape(.capsule)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color(.systemGroupedBackground))
+                    }
+
+                    VStack(spacing: 8) {
+                        if showClipboardBanner {
+                            clipboardSuggestionBanner
+                                .frame(maxWidth: 760)
+                        }
+
+                        if isAddressEditing, !omniboxSuggestions.isEmpty {
+                            omniboxAutocompleteDropdown
+                                .frame(maxWidth: 760)
+                                .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
+                        }
+
+                        if let blockedURL = session.lastBlockedPopupURL {
+                            popupBlockedBanner(for: blockedURL)
+                                .frame(maxWidth: 560)
+                                .transition(.opacity.combined(with: .move(edge: .top)))
+                        }
+
+                        if let toast = activeToastBanner {
+                            toastBannerView(toast)
+                                .frame(maxWidth: 420)
+                                .transition(.opacity.combined(with: .move(edge: .top)))
+                        }
+                    }
+                    .padding(.top, 10)
+                    .padding(.horizontal, 16)
+                    .frame(maxWidth: .infinity, alignment: .top)
+                    .animation(.snappy(duration: 0.2), value: omniboxSuggestions.count)
+                    .animation(.snappy(duration: 0.2), value: session.lastBlockedPopupURL != nil)
+                    .animation(.snappy(duration: 0.2), value: activeToastBanner?.id)
+                }
+            }
+        }
+        .onAppear {
+            if chromeCollapse.progress != 0 {
+                chromeCollapse.setExternalProgress(0, animated: false)
+            }
+        }
+    }
+
+    private var macDesktopNavigationBar: some View {
+        HStack(spacing: 10) {
+            // Left: Back & Forward with history menus on press-and-hold.
+            HStack(spacing: 4) {
+                Menu {
+                    ForEach(session.backHistoryItems) { item in
+                        Button {
+                            session.navigateBackForward(offset: item.id)
+                        } label: {
+                            Label(
+                                item.title.isEmpty ? (item.url.host() ?? item.url.absoluteString) : item.title,
+                                systemImage: "clock"
+                            )
+                        }
+                    }
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(session.canGoBack ? Color.primary : Color.secondary.opacity(0.35))
+                        .frame(width: 28, height: 28)
+                        .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                } primaryAction: {
+                    if session.canGoBack { session.navigateBack() }
+                }
+                .buttonStyle(.plain)
+                .disabled(!session.canGoBack)
+                .accessibilityLabel(L("Back"))
+
+                Menu {
+                    ForEach(session.forwardHistoryItems) { item in
+                        Button {
+                            session.navigateBackForward(offset: item.id)
+                        } label: {
+                            Label(
+                                item.title.isEmpty ? (item.url.host() ?? item.url.absoluteString) : item.title,
+                                systemImage: "clock"
+                            )
+                        }
+                    }
+                } label: {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(session.canGoForward ? Color.primary : Color.secondary.opacity(0.35))
+                        .frame(width: 28, height: 28)
+                        .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                } primaryAction: {
+                    if session.canGoForward { session.navigateForward() }
+                }
+                .buttonStyle(.plain)
+                .disabled(!session.canGoForward)
+                .accessibilityLabel(L("Forward"))
+            }
+
+            // Center: Crisp desktop omnibox with inline shield, URL field, reload/stop, and loading bar.
+            ZStack(alignment: .bottom) {
+                omniboxExpandedInnerContent
+                    .frame(height: 32)
+                    .background(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(Color(.secondarySystemBackground))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .strokeBorder(
+                                isAddressEditing
+                                    ? (session.isPrivate ? tokens.privateAccent : tokens.accent).opacity(0.65)
+                                    : Color(.separator).opacity(0.4),
+                                lineWidth: isAddressEditing ? 1.5 : 0.5
+                            )
+                    )
+
+                if session.isLoading {
+                    GeometryReader { barGeo in
+                        Capsule()
+                            .fill(session.isPrivate ? tokens.privateAccent : tokens.accent)
+                            .frame(
+                                width: max(24, barGeo.size.width * min(1, max(0.08, session.estimatedProgress))),
+                                height: 2
+                            )
+                            .animation(.easeOut(duration: 0.16), value: session.estimatedProgress)
+                    }
+                    .frame(height: 2)
+                    .padding(.horizontal, 10)
+                    .allowsHitTesting(false)
+                }
+            }
+            .frame(maxWidth: 780)
+            .frame(maxWidth: .infinity)
+
+            // Right: Media Radar + Overflow Menu.
+            HStack(spacing: 6) {
+                Button {
+                    isShowingRadarPopover.toggle()
+                } label: {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "dot.radiowaves.left.and.right")
+                            .symbolRenderingMode(.monochrome)
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(session.discoveredMediaBadgeCount > 0 ? tokens.accent : Color.secondary)
+                            .symbolEffect(.variableColor.iterative, isActive: session.isProbingMedia || session.activeProbeCount > 0)
+                            .frame(width: 30, height: 28)
+
+                        let radarCount = session.discoveredMediaBadgeCount
+                        if radarCount > 0 {
+                            Text(radarCount > 99 ? "99+" : "\(radarCount)")
+                                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                .foregroundStyle(tokens.onAccent)
+                                .padding(.horizontal, 3.5)
+                                .padding(.vertical, 0.5)
+                                .background(tokens.accent, in: Capsule())
+                                .offset(x: 4, y: -2)
+                        }
+                    }
+                    .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(
+                    session.discoveredMediaBadgeCount == 0
+                        ? L("Media Radar")
+                        : L("Media Radar (\(session.discoveredMediaBadgeCount))")
+                )
+                .help(L("Media Radar"))
+
+                Menu {
+                    browserOverflowMenuSections
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 28)
+                        .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(L("More"))
+                .help(L("More"))
+            }
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 44)
+        .background(Color(.systemBackground))
+    }
+    #endif
 
     // MARK: - Compact 36 pt Horizontal Trailing Capsule (`[((•)) · [1] · ⋯]`)
 
@@ -1789,27 +2111,31 @@ struct CleanroomBrowserWorkspaceView: View {
     private var keyboardShortcutsLayer: some View {
         Group {
             Button(L("Focus Address Bar")) {
+                if !isWorkspaceVisible {
+                    onRequestActivateBrowser?()
+                }
                 isAddressEditing = true
                 omniboxFocusTrigger &+= 1
             }
             .keyboardShortcut("l", modifiers: .command)
 
-            Button(L("New Tab")) {
-                browserStore.openNewTab(isPrivate: session.isPrivate, activate: true)
-            }
-            .keyboardShortcut("t", modifiers: .command)
-
+            #if !targetEnvironment(macCatalyst)
             Button(L("Close Tab")) {
+                guard isWorkspaceVisible else { return }
                 browserStore.closeTab(id: session.id)
             }
             .keyboardShortcut("w", modifiers: .command)
 
-            Button(L("Reopen Closed Tab")) {
-                _ = browserStore.reopenLastClosedTab()
+            Button(L("Tab Overview")) {
+                guard isWorkspaceVisible else { return }
+                session.capturePreviewSnapshot()
+                isShowingTabsSheet.toggle()
             }
-            .keyboardShortcut("t", modifiers: [.command, .shift])
+            .keyboardShortcut("\\", modifiers: [.command, .shift])
+            #endif
 
             Button(L("Reload")) {
+                guard isWorkspaceVisible else { return }
                 if !isStartPageVisible {
                     session.reloadCurrentContent()
                 }
@@ -1817,6 +2143,7 @@ struct CleanroomBrowserWorkspaceView: View {
             .keyboardShortcut("r", modifiers: .command)
 
             Button(L("Find on Page")) {
+                guard isWorkspaceVisible else { return }
                 if let activePDF = session.activePDF {
                     withAnimation(.snappy(duration: 0.2)) {
                         activePDF.isSearchVisible = true
@@ -1828,6 +2155,7 @@ struct CleanroomBrowserWorkspaceView: View {
             .keyboardShortcut("f", modifiers: .command)
 
             Button(L("Back")) {
+                guard isWorkspaceVisible else { return }
                 if session.canGoBack {
                     session.navigateBack()
                 }
@@ -1835,6 +2163,7 @@ struct CleanroomBrowserWorkspaceView: View {
             .keyboardShortcut("[", modifiers: .command)
 
             Button(L("Forward")) {
+                guard isWorkspaceVisible else { return }
                 if session.canGoForward {
                     session.navigateForward()
                 }
@@ -1842,6 +2171,7 @@ struct CleanroomBrowserWorkspaceView: View {
             .keyboardShortcut("]", modifiers: .command)
 
             Button(L("Zoom In")) {
+                guard isWorkspaceVisible else { return }
                 if let activePDF = session.activePDF {
                     activePDF.dispatch(.zoomIn)
                 } else if let host = session.currentBypassableHost, !isStartPageVisible {
@@ -1851,6 +2181,7 @@ struct CleanroomBrowserWorkspaceView: View {
             .keyboardShortcut("=", modifiers: .command)
 
             Button(L("Zoom In")) {
+                guard isWorkspaceVisible else { return }
                 if let activePDF = session.activePDF {
                     activePDF.dispatch(.zoomIn)
                 } else if let host = session.currentBypassableHost, !isStartPageVisible {
@@ -1860,6 +2191,7 @@ struct CleanroomBrowserWorkspaceView: View {
             .keyboardShortcut("+", modifiers: .command)
 
             Button(L("Zoom Out")) {
+                guard isWorkspaceVisible else { return }
                 if let activePDF = session.activePDF {
                     activePDF.dispatch(.zoomOut)
                 } else if let host = session.currentBypassableHost, !isStartPageVisible {
@@ -1869,6 +2201,7 @@ struct CleanroomBrowserWorkspaceView: View {
             .keyboardShortcut("-", modifiers: .command)
 
             Button(L("Reset Zoom")) {
+                guard isWorkspaceVisible else { return }
                 if let activePDF = session.activePDF {
                     activePDF.dispatch(.resetZoom)
                 } else if let host = session.currentBypassableHost, !isStartPageVisible {

@@ -23,6 +23,7 @@ fi
 echo "==> Building Dysprosium against SDK: $SDK (LiveContainer unsigned target)"
 rm -rf "$BUILD_DIR"
 mkdir -p "$BUILD_DIR"
+touch "$BUILD_DIR/.metadata_never_index"
 
 ARCHIVE_ARGS=(
   archive
@@ -62,6 +63,22 @@ if [ -z "$BUILT_SDK" ] || [ "$(printf '%s\n27.2\n' "$BUILT_SDK" | sort -V | head
   exit 1
 fi
 echo "OK: Verified platform=IOS and sdk=$BUILT_SDK"
+
+echo "==> Verifying iOS UIDeviceFamily ([1, 2]) and absence of macOS sandbox entitlements..."
+FAMILIES="$(/usr/libexec/PlistBuddy -c 'Print :UIDeviceFamily' "$APP_PATH/Info.plist" 2>/dev/null || true)"
+if ! echo "$FAMILIES" | grep -qE '(^|[[:space:]])1($|[[:space:]])' || ! echo "$FAMILIES" | grep -qE '(^|[[:space:]])2($|[[:space:]])'; then
+  echo "Error: Expected iOS UIDeviceFamily [1, 2], got: $FAMILIES" >&2
+  exit 1
+fi
+if echo "$FAMILIES" | grep -qE '(^|[[:space:]])6($|[[:space:]])'; then
+  echo "Error: iOS binary must not carry Mac idiom UIDeviceFamily 6: $FAMILIES" >&2
+  exit 1
+fi
+if codesign -d --entitlements - --xml "$APP_PATH" 2>/dev/null | grep -q "com.apple.security.app-sandbox"; then
+  echo "Error: iOS LiveContainer IPA must not embed macOS App Sandbox entitlements." >&2
+  exit 1
+fi
+echo "OK: Verified iOS UIDeviceFamily=[1, 2] with zero macOS entitlements"
 
 MARKETING_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_PATH/Info.plist" 2>/dev/null || echo "0.1.0")
 BUILD_NUM=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP_PATH/Info.plist" 2>/dev/null || echo "1")
