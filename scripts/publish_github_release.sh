@@ -75,7 +75,7 @@ Reproducible \`arm64\` builds produced on GitHub Actions (\`xcode-27\`) against 
 1. Download \`${IPA_NAME}\` below.
 2. Open **LiveContainer**, tap **+**, and import the \`.ipa\`.
 
-**macOS (Apple Silicon, macOS 27.2+)**
+**macOS (Apple Silicon, macOS 26.0+)**
 1. Download and unzip \`${MAC_ZIP_NAME}\`, then move \`Dysprosium.app\` into \`/Applications\`.
 2. Because open-source GitHub Release builds are ad-hoc signed without Apple notarization, clear the download quarantine attribute once before first launch:
    \`\`\`bash
