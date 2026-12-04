@@ -708,7 +708,9 @@ final class RangeEngineTests: XCTestCase {
         XCTAssertTrue(persistedManifest.contains { $0.id == "ubo-quick-fixes" })
 
         // 2. Verify off-MainActor scriptlet compilation, scriptlets_compiled.json persistence, and launch restoration
-        let now = Date()
+        // Anchor synthetic visits to local noon so subtracting up to 3,599 seconds never crosses midnight
+        // into a 46th calendar day when CI runs during the 00:00-00:59 UTC window.
+        let now = Calendar.current.date(bySettingHour: 12, minute: 0, second: 0, of: Date()) ?? Date()
         let offlineSubs: [FilterSubscription] = CleanroomContentBlocker.defaultCommunitySubscriptions.map { seed in
             var copy = seed
             if seed.id == "ubo-unbreak" {
@@ -833,7 +835,9 @@ final class RangeEngineTests: XCTestCase {
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let now = Date()
+        // Anchor synthetic visits to local noon so subtracting up to 3,599 seconds never crosses midnight
+        // into a 46th calendar day when CI runs during the 00:00-00:59 UTC window.
+        let now = Calendar.current.date(bySettingHour: 12, minute: 0, second: 0, of: Date()) ?? Date()
         let legacyFoldersJSON = tempDir.appendingPathComponent("favorite_folders.json")
         let legacyBookmarksJSON = tempDir.appendingPathComponent("bookmarks.json")
         let legacyHistoryJSON = tempDir.appendingPathComponent("history.json")
@@ -1337,7 +1341,9 @@ final class RangeEngineTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
         let store = BrowserSQLiteStore(stateDirectory: tempDir)
-        let now = Date()
+        // Anchor synthetic visits to local noon so subtracting up to 3,599 seconds never crosses midnight
+        // into a 46th calendar day when CI runs during the 00:00-00:59 UTC window.
+        let now = Calendar.current.date(bySettingHour: 12, minute: 0, second: 0, of: Date()) ?? Date()
         var entries: [BrowserHistoryEntry] = []
         entries.reserveCapacity(2_500)
         for idx in 0..<2_500 {
