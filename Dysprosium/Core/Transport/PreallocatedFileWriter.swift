@@ -102,6 +102,13 @@ public final class PreallocatedFileWriter: @unchecked Sendable {
         }
     }
 
+    /// Discards everything past `length`, e.g. the torn tail of an interrupted segment.
+    public func truncate(to length: Int64) throws {
+        if ftruncate(fd, off_t(length)) == -1 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+    }
+
     public func synchronize() throws {
         closeLock.lock()
         let activeFD = isClosed ? -1 : fd

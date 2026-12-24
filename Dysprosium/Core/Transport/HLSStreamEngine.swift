@@ -1,11 +1,64 @@
 import CommonCrypto
+import CryptoKit
 import Foundation
+import os
 
 public struct HLSProgressUpdate: Sendable {
     public let completedSegments: Int
     public let totalSegments: Int
     public let downloadedBytes: Int64
     public let activeLanes: Int
+    /// Cursor matching the bytes already written, or `nil` before the first whole segment lands.
+    public var resumeState: HLSResumeState? = nil
+}
+
+/// Running identity of an HLS prefix (`#EXT-X-MAP`, keys, and segments `0..<k`), folded in one segment at a time.
+///
+/// Query items count, because some origins route by them (`seg.php?id=7`, `key.php?kid=2`). Signing parameters
+/// do not: CDNs re-issue them on every playlist fetch, which would turn each resume into a restart.
+struct HLSPrefixFingerprint {
+    private static let signingParameters: Set<String> = [
+        "token", "access_token", "sig", "signature", "hmac", "auth", "hdnts", "exp", "expires",
+        "policy", "key-pair-id", "awsaccesskeyid",
+        "x-amz-signature", "x-amz-security-token", "x-amz-date", "x-amz-credential", "x-amz-expires"
+    ]
+
+    private var hasher = SHA256()
+
+    init(playlist: HLSStreamEngine.ParsedMediaPlaylist) {
+        let map = playlist.initializationMapURL.map {
+            Self.identity(of: $0, range: playlist.initializationByteRange)
+        }
+        absorb("map|\(map ?? "none")")
+    }
+
+    mutating func append(_ segment: HLSStreamEngine.SegmentItem) {
+        let media = Self.identity(of: segment.url, range: segment.byteRange)
+        let key = segment.keyURL.map { Self.identity(of: $0, range: nil) } ?? "none"
+        let iv = segment.explicitIV?.base64EncodedString() ?? "none"
+        absorb("seg|\(segment.mediaSequence)|\(segment.durationSeconds)|\(media)|\(key)|\(iv)")
+    }
+
+    var value: String {
+        hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    private mutating func absorb(_ record: String) {
+        hasher.update(data: Data((record + "\n").utf8))
+    }
+
+    private static func identity(of url: URL, range: HLSStreamEngine.ByteRangeSpec?) -> String {
+        let items = URLComponents(url: url, resolvingAgainstBaseURL: true)?.percentEncodedQueryItems ?? []
+        let query = items
+            .filter { !signingParameters.contains($0.name.lowercased()) }
+            .map { "\($0.name)=\($0.value ?? "")" }
+            .sorted()
+            .joined(separator: "&")
+        let host = (url.host() ?? "").lowercased()
+        let port = url.port.map { ":\($0)" } ?? ""
+        let span = range.map(\.headerValue) ?? ""
+        return "\(host)\(port)\(url.path())?\(query)#\(span)"
+    }
 }
 
 /// 2026-grade native HLS (`.m3u8`) stream engine with:
@@ -71,12 +124,16 @@ public struct HLSStreamEngine: Sendable {
         return SystemProxyBridge.acquireSessionLease(for: .hlsStream, targetURL: url)
     }
 
+    /// Downloads every segment into `destinationURL`, continuing from `resumeState` when it still matches both
+    /// the playlist and the file, or restarting from the first segment when it does not.
+    /// On cancellation or failure, the last progress update carries the exact cursor to resume from.
     public func downloadPlaylist(
         manifestURL: URL,
         headers: [String: String] = [:],
         destinationURL: URL,
         concurrency: Int = 8,
         preloadedManifestText: String? = nil,
+        resumeState: HLSResumeState? = nil,
         onProgress: @escaping @Sendable (HLSProgressUpdate) -> Void
     ) async throws -> HLSProgressUpdate {
         let lease = resolveSessionLease(for: manifestURL)
@@ -105,11 +162,30 @@ public struct HLSStreamEngine: Sendable {
             destinationURL: playlistOriginURL
         )
 
-        let writer = try PreallocatedFileWriter(fileURL: destinationURL, preallocateBytes: nil, truncateExisting: true)
+        let resumePoint = Self.validatedResumePoint(resumeState, playlist: playlist, fileURL: destinationURL)
+        if resumeState != nil, resumePoint == nil {
+            // Withdraw the rejected cursor before the bytes it describes are truncated.
+            onProgress(HLSProgressUpdate(
+                completedSegments: 0,
+                totalSegments: playlist.segments.count,
+                downloadedBytes: 0,
+                activeLanes: 0
+            ))
+        }
+        let writer = try PreallocatedFileWriter(
+            fileURL: destinationURL,
+            preallocateBytes: nil,
+            truncateExisting: resumePoint == nil
+        )
         defer { try? writer.close() }
 
+        let resumedSegments = resumePoint?.state.completedSegments ?? 0
+        var fingerprint = resumePoint?.fingerprint ?? HLSPrefixFingerprint(playlist: playlist)
         var writeCursor: Int64 = 0
-        if let initMapURL = playlist.initializationMapURL {
+        if let resumePoint {
+            writeCursor = resumePoint.state.contiguousByteOffset
+            try writer.truncate(to: writeCursor)
+        } else if let initMapURL = playlist.initializationMapURL {
             let initHeaders = CrossOriginRedirectAuthStripper.stripCrossOriginAuthHeaders(
                 from: playlistHeaders,
                 sourceURL: playlistOriginURL,
@@ -135,62 +211,28 @@ public struct HLSStreamEngine: Sendable {
         let aimd = AIMDConcurrencyGate(initialLimit: initialWindow, maxLimit: ceiling)
         let isFMP4 = playlist.isFragmentedMP4
 
-        var nextToSchedule = 0
-        var nextToWrite = 0
+        var nextToSchedule = resumedSegments
+        var nextToWrite = resumedSegments
         var inFlight = 0
-        var completedCount = 0
+        var completedCount = resumedSegments
         var pendingBuffer: [Int: Data] = [:]
         var pendingBufferBytes = 0
         let maxPendingBufferBytes = 32 * 1024 * 1024
         var lastProgressEmit = ContinuousClock.now - .seconds(1)
 
-        try await withThrowingTaskGroup(of: (Int, Data).self) { group in
-            let startBudget = await aimd.currentLimit
-            while nextToSchedule < min(startBudget, totalCount) {
-                let seg = playlist.segments[nextToSchedule]
-                nextToSchedule += 1
-                inFlight += 1
-                group.addTask {
-                    let payload = try await fetchDecryptAndSanitizeSegment(
-                        seg,
-                        manifestOriginURL: playlistOriginURL,
-                        headers: playlistHeaders,
-                        session: activeSession,
-                        isFragmentedMP4: isFMP4,
-                        keyCache: keyCache,
-                        aimd: aimd
-                    )
-                    return (seg.sequenceIndex, payload)
-                }
-            }
+        func currentResumeState() -> HLSResumeState? {
+            guard nextToWrite > 0 else { return nil }
+            return HLSResumeState(
+                completedSegments: nextToWrite,
+                contiguousByteOffset: writeCursor,
+                prefixFingerprint: fingerprint.value
+            )
+        }
 
-            // Signal manifest resolution immediately so TransferScheduler transitions `.resolving -> .downloading`
-            // with accurate segment totals and live worker count before the first segment finishes.
-            onProgress(HLSProgressUpdate(
-                completedSegments: 0,
-                totalSegments: totalCount,
-                downloadedBytes: writeCursor,
-                activeLanes: inFlight
-            ))
-
-            while let (seqIdx, segmentBytes) = try await group.next() {
-                inFlight -= 1
-                completedCount += 1
-                pendingBuffer[seqIdx] = segmentBytes
-                pendingBufferBytes += segmentBytes.count
-
-                while let readyData = pendingBuffer.removeValue(forKey: nextToWrite) {
-                    pendingBufferBytes = max(0, pendingBufferBytes - readyData.count)
-                    try writer.write(readyData, at: writeCursor)
-                    writeCursor += Int64(readyData.count)
-                    nextToWrite += 1
-                }
-
-                let targetWindow = await aimd.currentLimit
-                while nextToSchedule < totalCount,
-                      inFlight < targetWindow,
-                      pendingBuffer.count < max(8, targetWindow * 2),
-                      (pendingBufferBytes < maxPendingBufferBytes || inFlight == 0) {
+        do {
+            try await withThrowingTaskGroup(of: (Int, Data).self) { group in
+                let startBudget = aimd.currentLimit
+                while nextToSchedule < totalCount, inFlight < startBudget {
                     let seg = playlist.segments[nextToSchedule]
                     nextToSchedule += 1
                     inFlight += 1
@@ -208,17 +250,75 @@ public struct HLSStreamEngine: Sendable {
                     }
                 }
 
-                let now = ContinuousClock.now
-                if now - lastProgressEmit >= .milliseconds(200) || completedCount == totalCount {
-                    lastProgressEmit = now
-                    onProgress(HLSProgressUpdate(
-                        completedSegments: completedCount,
-                        totalSegments: totalCount,
-                        downloadedBytes: writeCursor,
-                        activeLanes: inFlight
-                    ))
+                // Signal manifest resolution immediately so TransferScheduler transitions `.resolving -> .downloading`
+                // with accurate segment totals and live worker count before the first segment finishes.
+                onProgress(HLSProgressUpdate(
+                    completedSegments: completedCount,
+                    totalSegments: totalCount,
+                    downloadedBytes: writeCursor,
+                    activeLanes: inFlight,
+                    resumeState: currentResumeState()
+                ))
+
+                while let (seqIdx, segmentBytes) = try await group.next() {
+                    inFlight -= 1
+                    completedCount += 1
+                    pendingBuffer[seqIdx] = segmentBytes
+                    pendingBufferBytes += segmentBytes.count
+
+                    while let readyData = pendingBuffer.removeValue(forKey: nextToWrite) {
+                        pendingBufferBytes = max(0, pendingBufferBytes - readyData.count)
+                        try writer.write(readyData, at: writeCursor)
+                        writeCursor += Int64(readyData.count)
+                        fingerprint.append(playlist.segments[nextToWrite])
+                        nextToWrite += 1
+                    }
+
+                    let targetWindow = aimd.currentLimit
+                    while nextToSchedule < totalCount,
+                          inFlight < targetWindow,
+                          pendingBuffer.count < max(8, targetWindow * 2),
+                          (pendingBufferBytes < maxPendingBufferBytes || inFlight == 0) {
+                        let seg = playlist.segments[nextToSchedule]
+                        nextToSchedule += 1
+                        inFlight += 1
+                        group.addTask {
+                            let payload = try await fetchDecryptAndSanitizeSegment(
+                                seg,
+                                manifestOriginURL: playlistOriginURL,
+                                headers: playlistHeaders,
+                                session: activeSession,
+                                isFragmentedMP4: isFMP4,
+                                keyCache: keyCache,
+                                aimd: aimd
+                            )
+                            return (seg.sequenceIndex, payload)
+                        }
+                    }
+
+                    let now = ContinuousClock.now
+                    if now - lastProgressEmit >= .milliseconds(200) || completedCount == totalCount {
+                        lastProgressEmit = now
+                        onProgress(HLSProgressUpdate(
+                            completedSegments: completedCount,
+                            totalSegments: totalCount,
+                            downloadedBytes: writeCursor,
+                            activeLanes: inFlight,
+                            resumeState: currentResumeState()
+                        ))
+                    }
                 }
             }
+        } catch {
+            try? writer.synchronize()
+            onProgress(HLSProgressUpdate(
+                completedSegments: nextToWrite,
+                totalSegments: totalCount,
+                downloadedBytes: writeCursor,
+                activeLanes: 0,
+                resumeState: currentResumeState()
+            ))
+            throw error
         }
 
         try writer.synchronize()
@@ -226,10 +326,34 @@ public struct HLSStreamEngine: Sendable {
             completedSegments: totalCount,
             totalSegments: totalCount,
             downloadedBytes: writeCursor,
-            activeLanes: 0
+            activeLanes: 0,
+            resumeState: currentResumeState()
         )
         onProgress(finalUpdate)
         return finalUpdate
+    }
+
+    /// Accepts `state` only if the staged file still holds the whole prefix and the current playlist still
+    /// describes the same one. Returns the fingerprint advanced to that point, ready for the next segment.
+    private static func validatedResumePoint(
+        _ state: HLSResumeState?,
+        playlist: ParsedMediaPlaylist,
+        fileURL: URL
+    ) -> (state: HLSResumeState, fingerprint: HLSPrefixFingerprint)? {
+        guard let state,
+              state.completedSegments > 0,
+              state.completedSegments <= playlist.segments.count,
+              state.contiguousByteOffset > 0,
+              let attributes = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+              let fileSize = (attributes[.size] as? NSNumber)?.int64Value,
+              fileSize >= state.contiguousByteOffset else {
+            return nil
+        }
+        var fingerprint = HLSPrefixFingerprint(playlist: playlist)
+        for segment in playlist.segments.prefix(state.completedSegments) {
+            fingerprint.append(segment)
+        }
+        return fingerprint.value == state.prefixFingerprint ? (state, fingerprint) : nil
     }
 
     // MARK: - Playlist Resolution, Discontinuity Ad Filtering & Parsing
@@ -632,12 +756,12 @@ public struct HLSStreamEngine: Sendable {
                 }
 
                 if (200...299).contains(http.statusCode) {
-                    if let aimd { await aimd.recordSuccess() }
+                    aimd?.recordSuccess()
                     return FetchedPayload(data: data, finalURL: http.url ?? url)
                 }
 
                 if http.statusCode == 408 || http.statusCode == 429 || (500...599).contains(http.statusCode) {
-                    if let aimd { await aimd.recordCongestion() }
+                    aimd?.recordCongestion()
                     let retryAfterSec = http.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init)
                     let backoffMs = Int((retryAfterSec ?? (0.35 * pow(2.0, Double(attempt)))) * 1000.0) + Int.random(in: 40...260)
                     if attempt + 1 < attempts {
@@ -668,7 +792,7 @@ public struct HLSStreamEngine: Sendable {
             } catch {
                 lastError = error
                 if attempt + 1 < attempts {
-                    if let aimd { await aimd.recordCongestion() }
+                    aimd?.recordCongestion()
                     let backoffMs = Int(300.0 * pow(2.0, Double(attempt))) + Int.random(in: 50...250)
                     try await Task.sleep(for: .milliseconds(min(backoffMs, 6_000)))
                 }
@@ -813,27 +937,41 @@ public struct HLSStreamEngine: Sendable {
 }
 
 /// BBR/TCP-inspired Additive-Increase / Multiplicative-Decrease concurrency window controller.
-private actor AIMDConcurrencyGate {
-    private(set) var currentLimit: Int
+private final class AIMDConcurrencyGate: Sendable {
+    private struct State {
+        var currentLimit: Int
+        var consecutiveCleanCount: Int = 0
+    }
+
     private let maxLimit: Int
-    private var consecutiveCleanCount: Int = 0
+    private let state: OSAllocatedUnfairLock<State>
 
     init(initialLimit: Int, maxLimit: Int) {
-        self.currentLimit = max(1, min(initialLimit, maxLimit))
-        self.maxLimit = max(1, maxLimit)
+        let clampedMax = max(1, maxLimit)
+        let clampedInitial = max(1, min(initialLimit, clampedMax))
+        self.maxLimit = clampedMax
+        self.state = OSAllocatedUnfairLock(initialState: State(currentLimit: clampedInitial))
+    }
+
+    var currentLimit: Int {
+        state.withLock { $0.currentLimit }
     }
 
     func recordSuccess() {
-        consecutiveCleanCount += 1
-        if consecutiveCleanCount >= 6, currentLimit < maxLimit {
-            currentLimit += 1
-            consecutiveCleanCount = 0
+        state.withLock { s in
+            s.consecutiveCleanCount += 1
+            if s.consecutiveCleanCount >= 6, s.currentLimit < maxLimit {
+                s.currentLimit += 1
+                s.consecutiveCleanCount = 0
+            }
         }
     }
 
     func recordCongestion() {
-        consecutiveCleanCount = 0
-        currentLimit = max(2, currentLimit / 2)
+        state.withLock { s in
+            s.consecutiveCleanCount = 0
+            s.currentLimit = max(2, s.currentLimit / 2)
+        }
     }
 }
 

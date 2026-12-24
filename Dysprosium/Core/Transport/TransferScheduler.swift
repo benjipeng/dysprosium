@@ -1,5 +1,7 @@
+import AVFoundation
 import Foundation
 import Observation
+import os
 import UIKit
 
 /// Central orchestrator coordinating simultaneous transfers across Control, Data, and Post-Processing planes.
@@ -43,6 +45,12 @@ public final class TransferScheduler {
     private var activeTasks: [UUID: Task<Void, Never>] = [:]
     private var speedTrackers: [UUID: ThroughputMeter] = [:]
     private var activeRunStartedAt: [UUID: ContinuousClock.Instant] = [:]
+    /// Paused runs still unwinding. The next run waits for them so two pipelines never share a staged file.
+    private var drainingTasks: [UUID: Task<Void, Never>] = [:]
+    /// Identifies the newest run per job, so an older run cannot clear or overwrite its successor's state.
+    private var runGenerations: [UUID: UInt64] = [:]
+    /// Track each run is transferring now. Progress callbacks for any other track arrived late and are ignored.
+    private var activeTrackIndexes: [UUID: Int] = [:]
     @ObservationIgnored
     nonisolated(unsafe) private var foregroundObserverToken: NSObjectProtocol?
 
@@ -100,13 +108,17 @@ public final class TransferScheduler {
         return (1...32).contains(saved) ? saved : 8
     }
 
-    /// Job IDs whose staging files must be retained across orphaned-staging sweeps.
-    private var resumableTransferIDs: Set<UUID> {
+    /// Job IDs whose staging files must be retained across orphaned-staging sweeps. Failed jobs count while
+    /// they hold a resume cursor, so Retry can still use the bytes on disk.
+    var resumableTransferIDs: Set<UUID> {
         Set(
             jobs.compactMap { job in
-                (job.lifecycle.isActive || job.lifecycle == .queued || job.lifecycle == .paused)
-                    ? job.id
-                    : nil
+                let hasCursor = job.trackResumeStates?.isEmpty == false || !job.slices.isEmpty
+                let isResumable = job.lifecycle.isActive
+                    || job.lifecycle == .queued
+                    || job.lifecycle == .paused
+                    || (job.lifecycle == .failed && hasCursor)
+                return isResumable ? job.id : nil
             }
         )
     }
@@ -353,8 +365,10 @@ public final class TransferScheduler {
     }
 
     public func pause(id: UUID) {
-        activeTasks[id]?.cancel()
-        activeTasks[id] = nil
+        if let task = activeTasks.removeValue(forKey: id) {
+            task.cancel()
+            drainingTasks[id] = task
+        }
         speedTrackers[id] = nil
         let runElapsed = consumeActiveRunElapsed(for: id)
         mutateJob(id: id) { job in
@@ -383,17 +397,48 @@ public final class TransferScheduler {
     }
 
     public func remove(id: UUID, deleteVaultFile: Bool = false) {
+        let cleanup = detachAndRemoveJobState(id: id, deleteVaultFile: deleteVaultFile)
+        if cleanup.stagingDir != nil || cleanup.vaultURL != nil {
+            Task.detached(priority: .userInitiated) {
+                if let stagingDir = cleanup.stagingDir {
+                    try? FileManager.default.removeItem(at: stagingDir)
+                }
+                if let vaultURL = cleanup.vaultURL {
+                    LiveContainerEnvironment.coordinatedRemoveItem(at: vaultURL)
+                }
+            }
+        }
+    }
+
+    public func removeAsync(id: UUID, deleteVaultFile: Bool = false) async {
+        let cleanup = detachAndRemoveJobState(id: id, deleteVaultFile: deleteVaultFile)
+        if cleanup.stagingDir != nil || cleanup.vaultURL != nil {
+            await Task.detached(priority: .userInitiated) {
+                if let stagingDir = cleanup.stagingDir {
+                    try? FileManager.default.removeItem(at: stagingDir)
+                }
+                if let vaultURL = cleanup.vaultURL {
+                    LiveContainerEnvironment.coordinatedRemoveItem(at: vaultURL)
+                }
+            }.value
+        }
+    }
+
+    private func detachAndRemoveJobState(id: UUID, deleteVaultFile: Bool) -> (stagingDir: URL?, vaultURL: URL?) {
         activeTasks[id]?.cancel()
         activeTasks[id] = nil
+        drainingTasks[id] = nil
+        runGenerations[id] = nil
+        activeTrackIndexes[id] = nil
         speedTrackers[id] = nil
         activeRunStartedAt[id] = nil
 
+        var stagingDir: URL?
+        var vaultURL: URL?
         if let existing = jobs.first(where: { $0.id == id }) {
-            let stagingDir = LiveContainerEnvironment.stagingDirectory.appendingPathComponent(id.uuidString, isDirectory: true)
-            try? FileManager.default.removeItem(at: stagingDir)
+            stagingDir = LiveContainerEnvironment.stagingDirectory.appendingPathComponent(id.uuidString, isDirectory: true)
             if deleteVaultFile, let rel = existing.destinationRelativePath {
-                let vaultURL = LiveContainerEnvironment.vaultDirectory.appendingPathComponent(rel)
-                LiveContainerEnvironment.coordinatedRemoveItem(at: vaultURL)
+                vaultURL = LiveContainerEnvironment.vaultDirectory.appendingPathComponent(rel)
             }
         }
 
@@ -401,12 +446,28 @@ public final class TransferScheduler {
         Task { await store?.delete(id: id) }
         syncKeepAlive()
         pumpQueue()
+        return (stagingDir, vaultURL)
     }
 
     /// Removes only the local file on disk to reclaim storage while preserving the completed
     /// `TransferJob` record and its transfer insights in SQLite history.
     public func removeLocalFileKeepingHistory(jobID: UUID?, fileURL: URL) {
         LiveContainerEnvironment.coordinatedRemoveItem(at: fileURL)
+        if let jobID {
+            mutateJob(id: jobID) { job in
+                if job.completedAt == nil && job.lifecycle == .completed {
+                    job.completedAt = job.updatedAt
+                }
+            }
+        }
+    }
+
+    /// Async off-`@MainActor` variant of `removeLocalFileKeepingHistory` for UI actions so coordinated
+    /// deletions on iCloud Drive / FileProvider folders never stall the main thread.
+    public func removeLocalFileKeepingHistoryAsync(jobID: UUID?, fileURL: URL) async {
+        await Task.detached(priority: .userInitiated) {
+            LiveContainerEnvironment.coordinatedRemoveItem(at: fileURL)
+        }.value
         if let jobID {
             mutateJob(id: jobID) { job in
                 if job.completedAt == nil && job.lifecycle == .completed {
@@ -506,6 +567,45 @@ public final class TransferScheduler {
         return targetURL
     }
 
+    @discardableResult
+    public func renameVaultFileAsync(jobID: UUID?, currentFileURL: URL, newBaseOrFullName: String) async throws -> URL {
+        let cleaned = newBaseOrFullName
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return currentFileURL }
+
+        let origExt = currentFileURL.pathExtension
+        let finalFilename: String
+        if !origExt.isEmpty && (cleaned as NSString).pathExtension.isEmpty {
+            finalFilename = "\(cleaned).\(origExt)"
+        } else {
+            finalFilename = cleaned
+        }
+
+        let targetURL = currentFileURL.deletingLastPathComponent().appendingPathComponent(finalFilename, isDirectory: false)
+        guard targetURL.standardizedFileURL != currentFileURL.standardizedFileURL else { return currentFileURL }
+
+        let excludeFromBackup = !LiveContainerEnvironment.isUsingCustomDownloadsFolder
+        try await Task.detached(priority: .userInitiated) {
+            try LiveContainerEnvironment.coordinatedRenameItem(from: currentFileURL, to: targetURL)
+            if excludeFromBackup {
+                var mutableTarget = targetURL
+                var rv = URLResourceValues()
+                rv.isExcludedFromBackup = true
+                try? mutableTarget.setResourceValues(rv)
+            }
+        }.value
+
+        if let jobID {
+            mutateJob(id: jobID) { job in
+                job.destinationRelativePath = finalFilename
+                job.title = finalFilename
+            }
+        }
+        return targetURL
+    }
+
     // MARK: - Internal Pipeline Execution
 
     private func pumpQueue() {
@@ -517,19 +617,21 @@ public final class TransferScheduler {
     }
 
     private func startJob(_ id: UUID) {
-        guard activeTasks[id] == nil,
-              let snapshot = jobs.first(where: { $0.id == id }) else { return }
+        guard activeTasks[id] == nil, jobs.contains(where: { $0.id == id }) else { return }
 
         mutateJob(id: id) { job in
             let needsManifestResolve = (job.plan == nil) || (job.plan?.kind == .hlsStream && (job.totalSegments ?? 0) == 0)
             job.lifecycle = needsManifestResolve ? .resolving : .downloading
             job.errorMessage = nil
         }
-        speedTrackers[id] = ThroughputMeter(initialBytes: snapshot.downloadedBytes)
 
+        let generation = (runGenerations[id] ?? 0) + 1
+        runGenerations[id] = generation
+        let predecessor = drainingTasks.removeValue(forKey: id)
         let task = Task { [weak self] in
+            await predecessor?.value
             guard let self else { return }
-            await self.runPipeline(for: id)
+            await self.runPipeline(for: id, generation: generation)
         }
         activeTasks[id] = task
         syncKeepAlive()
@@ -543,18 +645,30 @@ public final class TransferScheduler {
             || nsErr.domain == "Dysprosium.HLS"
     }
 
-    private func runPipeline(for id: UUID) async {
+    private func runPipeline(for id: UUID, generation: UInt64) async {
         defer {
-            activeTasks[id] = nil
-            speedTrackers[id] = nil
-            activeRunStartedAt[id] = nil
+            if runGenerations[id] == generation {
+                activeTasks[id] = nil
+                drainingTasks[id] = nil
+                activeTrackIndexes[id] = nil
+                speedTrackers[id] = nil
+                activeRunStartedAt[id] = nil
+            }
             syncKeepAlive()
             pumpQueue()
         }
 
-        guard let initial = jobs.first(where: { $0.id == id }) else { return }
+        // A predecessor paused mid-commit may have finished the job while this run waited for it.
+        guard !Task.isCancelled,
+              let initial = jobs.first(where: { $0.id == id }),
+              initial.lifecycle.isActive else { return }
+        // Seeded only now: the predecessor has just recorded its final byte count, and counting those bytes
+        // again would show up as a speed spike.
+        speedTrackers[id] = ThroughputMeter(initialBytes: initial.downloadedBytes)
         let jobStagingDir = LiveContainerEnvironment.stagingDirectory.appendingPathComponent(id.uuidString, isDirectory: true)
-        try? FileManager.default.createDirectory(at: jobStagingDir, withIntermediateDirectories: true)
+        await Task.detached(priority: .userInitiated) {
+            try? FileManager.default.createDirectory(at: jobStagingDir, withIntermediateDirectories: true)
+        }.value
 
         do {
             // Plane 1: Resolve Transfer Plan (reusing persisted plan when resuming)
@@ -596,6 +710,7 @@ public final class TransferScheduler {
                 do {
                     stagedTrackFiles = try await executeDataPlaneTracks(
                         for: id,
+                        generation: generation,
                         initial: initial,
                         plan: plan,
                         jobStagingDir: jobStagingDir,
@@ -630,17 +745,30 @@ public final class TransferScheduler {
                     let canReuseSlices = (previousETag != nil && refreshed.etag == previousETag)
                         && refreshed.tracks.count == 1
                         && plan.tracks.count == 1
-                    if !canReuseSlices {
-                        resumeSlices = nil
-                        try? FileManager.default.removeItem(at: jobStagingDir)
-                        try? FileManager.default.createDirectory(at: jobStagingDir, withIntermediateDirectories: true)
+                    // A refreshed HLS link usually points at the same segments. Keep the staged prefix and let
+                    // the engine check it against the new playlist.
+                    let canReuseHLSPrefix = refreshed.tracks.count == 1
+                        && plan.tracks.count == 1
+                        && refreshed.tracks[0].isHLSManifest
+                        && plan.tracks[0].isHLSManifest
+                        && refreshed.tracks[0].fileExtension == plan.tracks[0].fileExtension
+                    // `initial.slices` predates this run; the job now holds what the failed attempt reached.
+                    let latestSlices = jobs.first(where: { $0.id == id })?.slices ?? []
+                    resumeSlices = canReuseSlices && !latestSlices.isEmpty ? latestSlices : nil
+                    let canReuseStaging = canReuseSlices || canReuseHLSPrefix
+                    if !canReuseStaging {
+                        await Task.detached(priority: .userInitiated) {
+                            try? FileManager.default.removeItem(at: jobStagingDir)
+                            try? FileManager.default.createDirectory(at: jobStagingDir, withIntermediateDirectories: true)
+                        }.value
                     }
                     plan = refreshed
                     mutateJob(id: id) { job in
                         job.plan = refreshed
                         job.kind = refreshed.kind
                         job.totalBytes = refreshed.tracks.count == 1 ? refreshed.tracks.first?.expectedBytes : nil
-                        if !canReuseSlices {
+                        if !canReuseStaging {
+                            job.trackResumeStates = nil
                             job.slices = []
                             job.downloadedBytes = 0
                             job.completedSegments = 0
@@ -648,7 +776,7 @@ public final class TransferScheduler {
                         }
                         job.lifecycle = refreshed.kind == .hlsStream ? .resolving : .downloading
                     }
-                    speedTrackers[id] = ThroughputMeter(initialBytes: canReuseSlices ? (jobs.first(where: { $0.id == id })?.downloadedBytes ?? 0) : 0)
+                    speedTrackers[id] = ThroughputMeter(initialBytes: canReuseStaging ? (jobs.first(where: { $0.id == id })?.downloadedBytes ?? 0) : 0)
                 }
             }
 
@@ -658,7 +786,7 @@ public final class TransferScheduler {
             // Plane 3: Post-Processing / Atomic Vault Commit
             // Always perform FFmpeg C-API muxing inside fast local `jobStagingDir` first so
             // external FileProvider / iCloud Drive Custom Save Folders only ever see completed atomic commits.
-            let finalVaultURL: URL
+            let stagedFileToCommit: URL?
 
             if plan.requiresMuxing,
                let videoEntry = stagedTrackFiles.first(where: { $0.0 == .videoOnly }),
@@ -672,17 +800,14 @@ public final class TransferScheduler {
                     $0.speedBytesPerSec = 0
                 }
                 let stagedMuxOutput = jobStagingDir.appendingPathComponent("muxed-\(UUID().uuidString.prefix(8)).mp4")
-                try await FFmpegMuxActor.shared.remux(
-                    videoURL: videoEntry.1,
-                    audioURL: audioEntry.1,
-                    destinationURL: stagedMuxOutput
-                )
-                finalVaultURL = try LiveContainerEnvironment.commitStagedFile(
-                    from: stagedMuxOutput,
-                    toDirectory: LiveContainerEnvironment.downloadsDirectory,
-                    preferredFilename: plan.outputFilename,
-                    removeSource: true
-                )
+                try await postProcessStagedTracks(for: id, output: stagedMuxOutput) {
+                    try await FFmpegMuxActor.shared.remux(
+                        videoURL: videoEntry.1,
+                        audioURL: audioEntry.1,
+                        destinationURL: stagedMuxOutput
+                    )
+                }
+                stagedFileToCommit = stagedMuxOutput
             } else if plan.kind == .hlsStream, let primary = stagedTrackFiles.first?.1 {
                 mutateJob(id: id) {
                     if dataPlaneElapsed > 0 {
@@ -692,32 +817,53 @@ public final class TransferScheduler {
                     $0.activeLanes = 0
                     $0.speedBytesPerSec = 0
                 }
-                let stagedMuxOutput = jobStagingDir.appendingPathComponent("remuxed-\(UUID().uuidString.prefix(8)).mp4")
-                try await FFmpegMuxActor.shared.remuxSingleStreamToMP4(
-                    sourceURL: primary,
-                    destinationURL: stagedMuxOutput
-                )
-                finalVaultURL = try LiveContainerEnvironment.commitStagedFile(
-                    from: stagedMuxOutput,
-                    toDirectory: LiveContainerEnvironment.downloadsDirectory,
-                    preferredFilename: plan.outputFilename,
-                    removeSource: true
-                )
+                let isAlreadyMP4 = await Task.detached(priority: .userInitiated) {
+                    NativeMP4Remuxer.isISOBaseMediaFile(at: primary)
+                }.value
+                if isAlreadyMP4 {
+                    // Commit the staged track itself. Moving it first would strand a pause that lands in between:
+                    // the cursor would point at a file that is no longer there.
+                    stagedFileToCommit = primary
+                } else {
+                    let stagedMuxOutput = jobStagingDir.appendingPathComponent("remuxed-\(UUID().uuidString.prefix(8)).mp4")
+                    try await postProcessStagedTracks(for: id, output: stagedMuxOutput) {
+                        try await FFmpegMuxActor.shared.remuxSingleStreamToMP4(
+                            sourceURL: primary,
+                            destinationURL: stagedMuxOutput
+                        )
+                    }
+                    stagedFileToCommit = stagedMuxOutput
+                }
             } else if let primary = stagedTrackFiles.first?.1 {
-                finalVaultURL = try LiveContainerEnvironment.commitStagedFile(
-                    from: primary,
-                    toDirectory: LiveContainerEnvironment.downloadsDirectory,
-                    preferredFilename: plan.outputFilename,
-                    removeSource: true
-                )
+                stagedFileToCommit = primary
             } else {
-                let fallbackName = uniqueVaultFilename(desired: plan.outputFilename)
-                finalVaultURL = LiveContainerEnvironment.downloadsDirectory.appendingPathComponent(fallbackName)
+                stagedFileToCommit = nil
             }
-            let finalFilename = finalVaultURL.lastPathComponent
 
-            try? FileManager.default.removeItem(at: jobStagingDir)
-            let committedSize = (try? FileManager.default.attributesOfItem(atPath: finalVaultURL.path)[.size] as? Int64)
+            let downloadsDir = LiveContainerEnvironment.downloadsDirectory
+            let outputFilename = plan.outputFilename
+            // Last exit for a pause: past this point the file is published and staging is deleted.
+            try Task.checkCancellation()
+            let (finalVaultURL, committedSize): (URL, Int64?) = try await Task.detached(priority: .userInitiated) {
+                let committedURL: URL
+                if let stagedFileToCommit {
+                    committedURL = try LiveContainerEnvironment.commitStagedFile(
+                        from: stagedFileToCommit,
+                        toDirectory: downloadsDir,
+                        preferredFilename: outputFilename,
+                        removeSource: true
+                    )
+                } else {
+                    committedURL = LiveContainerEnvironment.uniqueDestinationURL(
+                        in: downloadsDir,
+                        desiredFilename: outputFilename
+                    )
+                }
+                try? FileManager.default.removeItem(at: jobStagingDir)
+                let size = (try? FileManager.default.attributesOfItem(atPath: committedURL.path)[.size] as? Int64)
+                return (committedURL, size)
+            }.value
+            let finalFilename = finalVaultURL.lastPathComponent
             let completedNow = Date()
             let muxingAlreadyAccumulated = plan.requiresMuxing || plan.kind == .hlsStream
 
@@ -745,6 +891,7 @@ public final class TransferScheduler {
                     job.totalBytes = committedSize
                 }
                 job.destinationRelativePath = finalFilename
+                job.trackResumeStates = nil
                 // Automatically scrub sensitive Cookie/Authorization headers on completion before persisting.
                 job = job.strippingAuthHeaders()
             }
@@ -753,6 +900,7 @@ public final class TransferScheduler {
         } catch let urlErr as URLError where urlErr.code == .cancelled {
             // Cancelled URLSession task during pause.
         } catch {
+            guard runGenerations[id] == generation else { return }
             let runElapsed = consumeActiveRunElapsed(for: id)
             mutateJob(id: id) { job in
                 guard job.lifecycle != .paused else { return }
@@ -767,8 +915,51 @@ public final class TransferScheduler {
         }
     }
 
+    /// Runs a mux step that writes `output`, removing it again unless the step finishes uncancelled.
+    /// A failure means the staged tracks may be bad, so their cursors are dropped and Retry fetches them again.
+    /// Pausing or running out of space says nothing about the bytes, so those keep them.
+    func postProcessStagedTracks(
+        for id: UUID,
+        output: URL,
+        _ step: @Sendable () async throws -> Void
+    ) async throws {
+        do {
+            try await step()
+            try Task.checkCancellation()
+        } catch {
+            if !Task.isCancelled, !Self.isOutOfSpace(error) {
+                mutateJob(id: id) { $0.trackResumeStates = nil }
+            }
+            await Task.detached(priority: .userInitiated) {
+                try? FileManager.default.removeItem(at: output)
+            }.value
+            throw error
+        }
+    }
+
+    private static func isOutOfSpace(_ error: Error) -> Bool {
+        var pending = [error as NSError]
+        while let candidate = pending.popLast() {
+            switch (candidate.domain, candidate.code) {
+            case (NSPOSIXErrorDomain, Int(ENOSPC)),
+                 (NSCocoaErrorDomain, CocoaError.Code.fileWriteOutOfSpace.rawValue),
+                 (AVFoundationErrorDomain, AVError.Code.diskFull.rawValue):
+                return true
+            default:
+                if let underlying = candidate.userInfo[NSUnderlyingErrorKey] as? NSError {
+                    pending.append(underlying)
+                }
+                if let several = candidate.userInfo[NSMultipleUnderlyingErrorsKey] as? [NSError] {
+                    pending.append(contentsOf: several)
+                }
+            }
+        }
+        return false
+    }
+
     private func executeDataPlaneTracks(
         for id: UUID,
+        generation: UInt64,
         initial: TransferJob,
         plan: ResolvedTransferPlan,
         jobStagingDir: URL,
@@ -795,59 +986,180 @@ public final class TransferScheduler {
             let trackHeaders = track.headers
             let baseOffset = completedTracksBytes
 
-            if track.isHLSManifest {
-                let finalHLS = try await hlsEngine.downloadPlaylist(
-                    manifestURL: track.remoteURL,
-                    headers: trackHeaders,
-                    destinationURL: stagedFile,
-                    concurrency: initial.configuredLanes,
-                    preloadedManifestText: track.preloadedManifestText
-                ) { [weak self] prog in
-                    Task { @MainActor [weak self] in
-                        self?.applyHLSProgress(id: id, update: prog)
-                    }
+            // Single-track range transfers keep resuming from `job.slices`.
+            let tracksResumeState = isMultiTrack || track.isHLSManifest
+            var resumeState = tracksResumeState
+                ? jobs.first(where: { $0.id == id })?.trackResumeState(at: trackIdx)
+                : nil
+            if let candidate = resumeState {
+                let stagedSize = await Self.stagedFileSize(at: stagedFile)
+                if !candidate.matchesStagedFile(ofSize: stagedSize) {
+                    // Drop it before the engine recreates the file: a crash would otherwise leave a cursor that
+                    // vouches for bytes nobody wrote.
+                    resumeState = nil
+                    mutateJob(id: id) { $0.clearTrackResumeState(at: trackIdx) }
                 }
-                applyHLSProgress(id: id, update: finalHLS)
-                completedTracksBytes += finalHLS.downloadedBytes
-            } else {
-                let cfg = RangeEngineConfiguration(maxLanes: initial.configuredLanes)
-                let finalRange = try await rangeEngine.download(
-                    url: track.remoteURL,
-                    headers: trackHeaders,
-                    destinationURL: stagedFile,
-                    knownTotalBytes: track.expectedBytes,
-                    supportsRangesHint: track.supportsByteRanges,
-                    existingSlices: (!isMultiTrack && trackIdx == 0) ? resumeSlices : nil,
-                    ifRangeValidator: (!isMultiTrack && trackIdx == 0) ? ifRangeValidator : nil,
-                    configuration: cfg
-                ) { [weak self] prog in
-                    let adjusted = isMultiTrack
-                        ? RangeProgressUpdate(
-                            downloadedBytes: baseOffset + prog.downloadedBytes,
-                            totalBytes: aggregateExpectedBytes,
-                            activeLanes: prog.activeLanes,
-                            slices: trackIdx == 0 ? prog.slices : []
+            }
+            if let finished = resumeState, finished.isComplete {
+                completedTracksBytes += finished.byteCount
+                stagedTrackFiles.append((track.role, stagedFile))
+                continue
+            }
+
+            let checkpoint = TrackCheckpointBox()
+            activeTrackIndexes[id] = trackIdx
+            do {
+                if track.isHLSManifest {
+                    let finalHLS = try await hlsEngine.downloadPlaylist(
+                        manifestURL: track.remoteURL,
+                        headers: trackHeaders,
+                        destinationURL: stagedFile,
+                        concurrency: initial.configuredLanes,
+                        preloadedManifestText: track.preloadedManifestText,
+                        resumeState: resumeState?.hls
+                    ) { [weak self] prog in
+                        let trackState = prog.resumeState.map { TrackResumeState(trackIndex: trackIdx, hls: $0) }
+                        checkpoint.store(trackState)
+                        Task { @MainActor [weak self] in
+                            guard let self, self.isCurrentTrack(trackIdx, of: id, generation: generation) else { return }
+                            if trackState == nil {
+                                self.discardResumeCursor(id: id, trackIndex: trackIdx)
+                            }
+                            self.applyHLSProgress(id: id, update: prog, trackState: trackState)
+                        }
+                    }
+                    applyHLSProgress(id: id, update: finalHLS)
+                    completedTracksBytes += finalHLS.downloadedBytes
+                } else {
+                    let cfg = RangeEngineConfiguration(maxLanes: initial.configuredLanes)
+                    let finalRange = try await rangeEngine.download(
+                        url: track.remoteURL,
+                        headers: trackHeaders,
+                        destinationURL: stagedFile,
+                        knownTotalBytes: resumeState?.byteCount ?? track.expectedBytes,
+                        supportsRangesHint: track.supportsByteRanges,
+                        existingSlices: isMultiTrack ? resumeState?.slices : resumeSlices,
+                        ifRangeValidator: isMultiTrack ? resumeState?.ifRangeValidator : ifRangeValidator,
+                        configuration: cfg
+                    ) { [weak self] prog in
+                        let trackState = TrackResumeState(
+                            trackIndex: trackIdx,
+                            byteCount: prog.totalBytes ?? 0,
+                            slices: prog.slices,
+                            ifRangeValidator: prog.ifRangeValidator
                         )
-                        : prog
-                    Task { @MainActor [weak self] in
-                        self?.applyRangeProgress(id: id, update: adjusted)
+                        checkpoint.store(trackState)
+                        let adjusted = isMultiTrack
+                            ? RangeProgressUpdate(
+                                downloadedBytes: baseOffset + prog.downloadedBytes,
+                                totalBytes: aggregateExpectedBytes,
+                                activeLanes: prog.activeLanes,
+                                slices: trackIdx == 0 ? prog.slices : []
+                            )
+                            : prog
+                        Task { @MainActor [weak self] in
+                            guard let self, self.isCurrentTrack(trackIdx, of: id, generation: generation) else { return }
+                            self.applyRangeProgress(id: id, update: adjusted, trackState: isMultiTrack ? trackState : nil)
+                        }
                     }
+                    let adjustedFinal = isMultiTrack
+                        ? RangeProgressUpdate(
+                            downloadedBytes: baseOffset + finalRange.downloadedBytes,
+                            totalBytes: aggregateExpectedBytes,
+                            activeLanes: finalRange.activeLanes,
+                            slices: trackIdx == 0 ? finalRange.slices : []
+                        )
+                        : finalRange
+                    applyRangeProgress(id: id, update: adjustedFinal)
+                    completedTracksBytes += finalRange.downloadedBytes
                 }
-                let adjustedFinal = isMultiTrack
-                    ? RangeProgressUpdate(
-                        downloadedBytes: baseOffset + finalRange.downloadedBytes,
-                        totalBytes: aggregateExpectedBytes,
-                        activeLanes: finalRange.activeLanes,
-                        slices: trackIdx == 0 ? finalRange.slices : []
-                    )
-                    : finalRange
-                applyRangeProgress(id: id, update: adjustedFinal)
-                completedTracksBytes += finalRange.downloadedBytes
+            } catch {
+                activeTrackIndexes[id] = nil
+                // Pausing stops progress updates, so take the exact cursor the engine left behind.
+                syncJob(
+                    id: id,
+                    to: checkpoint.cursor,
+                    trackIndex: trackIdx,
+                    baseOffset: baseOffset,
+                    recordsTrackState: tracksResumeState
+                )
+                throw error
+            }
+            activeTrackIndexes[id] = nil
+            if tracksResumeState {
+                let finished = TrackResumeState(
+                    trackIndex: trackIdx,
+                    isComplete: true,
+                    byteCount: completedTracksBytes - baseOffset
+                )
+                mutateJob(id: id) { $0.recordTrackResumeState(finished) }
             }
             stagedTrackFiles.append((track.role, stagedFile))
         }
 
         return stagedTrackFiles
+    }
+
+    private func isCurrentTrack(_ trackIndex: Int, of id: UUID, generation: UInt64) -> Bool {
+        runGenerations[id] == generation && activeTrackIndexes[id] == trackIndex
+    }
+
+    /// Forgets a cursor the HLS engine refused, along with the progress it stood for.
+    private func discardResumeCursor(id: UUID, trackIndex: Int) {
+        guard jobs.first(where: { $0.id == id })?.trackResumeState(at: trackIndex) != nil else { return }
+        mutateJob(id: id) { job in
+            job.clearTrackResumeState(at: trackIndex)
+            job.downloadedBytes = 0
+            job.completedSegments = 0
+        }
+        if speedTrackers[id] != nil {
+            speedTrackers[id] = ThroughputMeter(initialBytes: 0)
+        }
+    }
+
+    /// Aligns the job with where its stopped track really ended, so the next run and the UI start from there.
+    private func syncJob(
+        id: UUID,
+        to cursor: TrackCheckpointBox.Cursor,
+        trackIndex: Int,
+        baseOffset: Int64,
+        recordsTrackState: Bool
+    ) {
+        switch cursor {
+        case .unreported:
+            return
+        case .nothingStaged:
+            mutateJob(id: id) { job in
+                job.clearTrackResumeState(at: trackIndex)
+                job.downloadedBytes = 0
+                job.completedSegments = 0
+            }
+        case .staged(let state):
+            mutateJob(id: id) { job in
+                if let hls = state.hls {
+                    job.downloadedBytes = hls.contiguousByteOffset
+                    job.completedSegments = hls.completedSegments
+                } else {
+                    let idleSlices = state.slices.map { slice in
+                        var idle = slice
+                        idle.isActiveLane = false
+                        return idle
+                    }
+                    job.downloadedBytes = baseOffset + idleSlices.reduce(Int64(0)) { $0 + $1.completedBytes }
+                    job.slices = trackIndex == 0 ? idleSlices : []
+                }
+                if recordsTrackState {
+                    job.recordTrackResumeState(state)
+                }
+            }
+        }
+    }
+
+    private nonisolated static func stagedFileSize(at url: URL) async -> Int64? {
+        await Task.detached(priority: .userInitiated) {
+            let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+            return (attributes?[.size] as? NSNumber)?.int64Value
+        }.value
     }
 
     private func consumeActiveRunElapsed(for id: UUID) -> Double {
@@ -857,7 +1169,7 @@ public final class TransferScheduler {
         return max(0, seconds)
     }
 
-    private func applyRangeProgress(id: UUID, update: RangeProgressUpdate) {
+    private func applyRangeProgress(id: UUID, update: RangeProgressUpdate, trackState: TrackResumeState? = nil) {
         let isTerminal = update.totalBytes.map { update.downloadedBytes >= $0 } ?? false
         guard let measurement = speedTrackers[id]?.record(totalBytesNow: update.downloadedBytes, force: isTerminal) else {
             return
@@ -868,6 +1180,7 @@ public final class TransferScheduler {
             job.totalBytes = update.totalBytes ?? job.totalBytes
             job.activeLanes = update.activeLanes
             job.slices = update.slices
+            if let trackState { job.recordTrackResumeState(trackState) }
             job.speedBytesPerSec = measurement.emaBytesPerSec
             if measurement.emaBytesPerSec > (job.peakSpeedBytesPerSec ?? 0) {
                 job.peakSpeedBytesPerSec = measurement.emaBytesPerSec
@@ -881,9 +1194,14 @@ public final class TransferScheduler {
         }
     }
 
-    private func applyHLSProgress(id: UUID, update: HLSProgressUpdate) {
+    private func applyHLSProgress(id: UUID, update: HLSProgressUpdate, trackState: TrackResumeState? = nil) {
         let isTerminal = update.totalSegments > 0 && update.completedSegments >= update.totalSegments
-        let isInitialConnect = update.completedSegments == 0 && update.totalSegments > 0 && update.activeLanes > 0
+        // The first connected update of a run always lands, even mid-stream: until it does, a resumed job shows
+        // no lanes, and one that just re-resolved stays in `.resolving` until its next segment finishes.
+        let isFirstOfRun = speedTrackers[id]?.hasAcceptedSample == false
+        let isInitialConnect = update.totalSegments > 0
+            && update.activeLanes > 0
+            && (update.completedSegments == 0 || isFirstOfRun)
         guard let measurement = speedTrackers[id]?.record(totalBytesNow: update.downloadedBytes, force: isTerminal || isInitialConnect) else {
             return
         }
@@ -894,6 +1212,7 @@ public final class TransferScheduler {
             }
             job.completedSegments = update.completedSegments
             job.totalSegments = update.totalSegments
+            if let trackState { job.recordTrackResumeState(trackState) }
             job.downloadedBytes = update.downloadedBytes
             job.activeLanes = update.activeLanes
             job.speedBytesPerSec = measurement.emaBytesPerSec
@@ -927,19 +1246,24 @@ public final class TransferScheduler {
         let needsAudio = jobs.contains(where: \.lifecycle.isActive)
         SilentAudioKeepAlive.shared.setRequired(needsAudio)
     }
+}
 
-    private func uniqueVaultFilename(desired: String) -> String {
-        let vault = LiveContainerEnvironment.vaultDirectory
-        let nsName = desired as NSString
-        let stem = nsName.deletingPathExtension
-        let ext = nsName.pathExtension
-        var candidate = desired
-        var counter = 2
-        while FileManager.default.fileExists(atPath: vault.appendingPathComponent(candidate).path) {
-            candidate = ext.isEmpty ? "\(stem) (\(counter))" : "\(stem) (\(counter)).\(ext)"
-            counter += 1
-        }
-        return candidate
+/// Newest engine cursor for the running track, written from engine callbacks and read once the run stops.
+private final class TrackCheckpointBox: Sendable {
+    enum Cursor: Sendable {
+        /// The engine stopped before reporting anything, so whatever the job recorded earlier still stands.
+        case unreported
+        /// The engine started from zero and has not finished a segment yet.
+        case nothingStaged
+        case staged(TrackResumeState)
+    }
+
+    private let state = OSAllocatedUnfairLock<Cursor>(initialState: .unreported)
+
+    var cursor: Cursor { state.withLock { $0 } }
+
+    func store(_ newValue: TrackResumeState?) {
+        state.withLock { $0 = newValue.map(Cursor.staged) ?? .nothingStaged }
     }
 }
 
@@ -955,6 +1279,7 @@ private struct ThroughputMeter {
     private var lastSparklineTick: ContinuousClock.Instant
     private var lastPersistTick: ContinuousClock.Instant
     private var ema: Double = 0
+    private(set) var hasAcceptedSample = false
 
     init(initialBytes: Int64) {
         let now = ContinuousClock.now
@@ -976,6 +1301,7 @@ private struct ThroughputMeter {
         ema = ema == 0 ? instant : (0.35 * instant + 0.65 * ema)
         lastBytes = totalBytesNow
         lastTick = now
+        hasAcceptedSample = true
 
         let sparkElapsed = now - lastSparklineTick
         let sparkSec = Double(sparkElapsed.components.seconds) + Double(sparkElapsed.components.attoseconds) / 1e18

@@ -91,6 +91,65 @@ public struct ByteRangeSlice: Identifiable, Codable, Sendable, Equatable {
     }
 }
 
+/// Segment-boundary resume cursor for one HLS track.
+///
+/// `completedSegments` and `contiguousByteOffset` describe the same instant: the staged file holds exactly
+/// segments `0..<completedSegments` (plus any `#EXT-X-MAP` box) in its first `contiguousByteOffset` bytes.
+/// Bytes past that offset are a torn segment and must be truncated before appending.
+public struct HLSResumeState: Codable, Sendable, Equatable {
+    public var completedSegments: Int
+    public var contiguousByteOffset: Int64
+    /// Identity of the init map, keys, and segments behind the staged prefix (see `HLSPrefixFingerprint`).
+    public var prefixFingerprint: String
+
+    public init(completedSegments: Int, contiguousByteOffset: Int64, prefixFingerprint: String) {
+        self.completedSegments = completedSegments
+        self.contiguousByteOffset = contiguousByteOffset
+        self.prefixFingerprint = prefixFingerprint
+    }
+}
+
+/// Persisted progress of one staged `track-N` file, so pause/resume never refetches bytes already on disk.
+public struct TrackResumeState: Codable, Sendable, Equatable {
+    public var trackIndex: Int
+    /// Set only after the engine returned and fsynced the file. File size cannot stand in for this flag:
+    /// range downloads preallocate the full length up front.
+    public var isComplete: Bool
+    /// Expected on-disk size: the final size when complete, or the preallocated length of a partial range file.
+    public var byteCount: Int64
+    public var slices: [ByteRangeSlice]
+    /// `If-Range` validator observed on this track's own responses.
+    public var ifRangeValidator: String?
+    public var hls: HLSResumeState?
+
+    public init(
+        trackIndex: Int,
+        isComplete: Bool = false,
+        byteCount: Int64 = 0,
+        slices: [ByteRangeSlice] = [],
+        ifRangeValidator: String? = nil,
+        hls: HLSResumeState? = nil
+    ) {
+        self.trackIndex = trackIndex
+        self.isComplete = isComplete
+        self.byteCount = byteCount
+        self.slices = slices
+        self.ifRangeValidator = ifRangeValidator
+        self.hls = hls
+    }
+
+    /// Whether this state still describes the staged file on disk. HLS prefixes are checked by
+    /// `HLSStreamEngine`, which also needs the current playlist.
+    func matchesStagedFile(ofSize fileSize: Int64?) -> Bool {
+        guard let fileSize else { return false }
+        if isComplete { return byteCount > 0 && fileSize == byteCount }
+        if let hls { return fileSize >= hls.contiguousByteOffset }
+        return byteCount > 0
+            && fileSize == byteCount
+            && slices.reduce(Int64(0)) { $0 + $1.totalBytes } == byteCount
+    }
+}
+
 /// Describes one physical track to fetch (e.g., direct file, video-only DASH track, audio-only M4A track, or HLS playlist).
 public struct ResolvedTrackDescriptor: Codable, Sendable, Equatable, Identifiable {
     public enum TrackRole: String, Codable, Sendable {
@@ -239,6 +298,9 @@ public struct TransferJob: Identifiable, Codable, Sendable, Equatable {
     public var averageSpeedBytesPerSec: Double?
     /// Originating browser profile ID (`nil` for legacy/direct/private downloads).
     public var sourceProfileID: String?
+    /// Per-track resume cursors for HLS and multi-track transfers (`nil` in records from earlier builds).
+    /// Single-track range transfers resume from `slices`.
+    public var trackResumeStates: [TrackResumeState]?
 
     public init(
         id: UUID = UUID(),
@@ -267,7 +329,8 @@ public struct TransferJob: Identifiable, Codable, Sendable, Equatable {
         activeDurationSeconds: Double? = nil,
         peakSpeedBytesPerSec: Double? = nil,
         averageSpeedBytesPerSec: Double? = nil,
-        sourceProfileID: String? = nil
+        sourceProfileID: String? = nil,
+        trackResumeStates: [TrackResumeState]? = nil
     ) {
         self.id = id
         self.sourceURL = sourceURL
@@ -299,6 +362,28 @@ public struct TransferJob: Identifiable, Codable, Sendable, Equatable {
         self.peakSpeedBytesPerSec = peakSpeedBytesPerSec
         self.averageSpeedBytesPerSec = averageSpeedBytesPerSec
         self.sourceProfileID = sourceProfileID
+        self.trackResumeStates = trackResumeStates
+    }
+
+    func trackResumeState(at trackIndex: Int) -> TrackResumeState? {
+        trackResumeStates?.first { $0.trackIndex == trackIndex }
+    }
+
+    /// Records a track cursor. A late partial update never downgrades a track already marked complete.
+    mutating func recordTrackResumeState(_ state: TrackResumeState) {
+        var states = trackResumeStates ?? []
+        if let idx = states.firstIndex(where: { $0.trackIndex == state.trackIndex }) {
+            guard state.isComplete || !states[idx].isComplete else { return }
+            states[idx] = state
+        } else {
+            states.append(state)
+        }
+        trackResumeStates = states
+    }
+
+    mutating func clearTrackResumeState(at trackIndex: Int) {
+        trackResumeStates?.removeAll { $0.trackIndex == trackIndex }
+        if trackResumeStates?.isEmpty == true { trackResumeStates = nil }
     }
 
     private static let sensitiveAuthHeaderNames: Set<String> = [

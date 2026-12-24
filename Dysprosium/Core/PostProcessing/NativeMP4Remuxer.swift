@@ -10,12 +10,12 @@ import Foundation
 /// - Pass 2 streams each complete Access Unit / AAC frame directly into `AVAssetWriterInput`
 ///   gated on `isReadyForMoreMediaData` via independent per-PID cursors, keeping dirty heap RAM O(1).
 public enum NativeMP4Remuxer {
-    public enum RemuxError: LocalizedError {
+    public enum RemuxError: LocalizedError, CustomNSError {
         case invalidTransportStream
         case noSupportedElementaryStreams
         case formatDescriptionCreationFailed(OSStatus)
-        case assetWriterInitializationFailed(String)
-        case assetWriterFailed(String)
+        case assetWriterInitializationFailed(String, underlying: (any Error)? = nil)
+        case assetWriterFailed(String, underlying: (any Error)? = nil)
 
         public var errorDescription: String? {
             switch self {
@@ -25,10 +25,20 @@ public enum NativeMP4Remuxer {
                 return L("No H.264/HEVC video or AAC audio elementary streams found in MPEG-TS.")
             case .formatDescriptionCreationFailed(let status):
                 return L("CoreMedia format description creation failed (OSStatus \(status)).")
-            case .assetWriterInitializationFailed(let reason):
+            case .assetWriterInitializationFailed(let reason, _):
                 return L("AVAssetWriter initialization failed: \(reason)")
-            case .assetWriterFailed(let reason):
+            case .assetWriterFailed(let reason, _):
                 return L("AVAssetWriter passthrough remux failed: \(reason)")
+            }
+        }
+
+        /// Exposes the writer's own error, so callers can tell a full disk from a bad stream.
+        public var errorUserInfo: [String: Any] {
+            switch self {
+            case .assetWriterInitializationFailed(_, let underlying?), .assetWriterFailed(_, let underlying?):
+                return [NSUnderlyingErrorKey: underlying as NSError]
+            default:
+                return [:]
             }
         }
     }
@@ -94,11 +104,21 @@ public enum NativeMP4Remuxer {
         return ["ftyp", "styp", "moov", "moof", "sidx", "free"].contains(fourCC)
     }
 
-    /// Losslessly remuxes a local MPEG-TS (`.ts`) file into a fast-start `.mp4` file using
+    /// Creates the passthrough MP4 writer. Faststart stays off: it rewrites the finished `mdat` to move `moov`
+    /// forward, doubling flash writes, and every consumer opens the result as a seekable local file.
+    static func makeWriter(outputURL: URL) throws -> AVAssetWriter {
+        let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
+        writer.shouldOptimizeForNetworkUse = false
+        return writer
+    }
+
+    /// Losslessly remuxes a local MPEG-TS (`.ts`) file into an `.mp4` file using
     /// 2-pass streaming over a memory-mapped file into `CoreMedia` + `AVAssetWriter`.
     public static func remuxMPEGTS(from sourceURL: URL, to destinationURL: URL) async throws {
+        try Task.checkCancellation()
         let tsData = try Data(contentsOf: sourceURL, options: .mappedIfSafe)
         let scan = try scanTransportStream(tsData)
+        try Task.checkCancellation()
 
         guard scan.videoSampleCount > 0 || scan.audioSampleCount > 0 else {
             throw RemuxError.noSupportedElementaryStreams
@@ -128,8 +148,7 @@ public enum NativeMP4Remuxer {
         }
 
         try? FileManager.default.removeItem(at: destinationURL)
-        let writer = try AVAssetWriter(outputURL: destinationURL, fileType: .mp4)
-        writer.shouldOptimizeForNetworkUse = true
+        let writer = try makeWriter(outputURL: destinationURL)
 
         var videoInput: AVAssetWriterInput?
         if let vDesc = videoFormatDesc, scan.videoSampleCount > 0 {
@@ -152,7 +171,7 @@ public enum NativeMP4Remuxer {
         }
 
         guard writer.startWriting() else {
-            throw RemuxError.assetWriterInitializationFailed(writer.error?.localizedDescription ?? "startWriting returned false")
+            throw RemuxError.assetWriterInitializationFailed(writer.error?.localizedDescription ?? "startWriting returned false", underlying: writer.error)
         }
         writer.startSession(atSourceTime: .zero)
 
@@ -197,6 +216,7 @@ public enum NativeMP4Remuxer {
                 audioInput: audioInput,
                 epochOrigin90k: scan.minTick90k
             )
+            try Task.checkCancellation()
         } catch {
             writer.cancelWriting()
             try? FileManager.default.removeItem(at: destinationURL)
@@ -206,7 +226,7 @@ public enum NativeMP4Remuxer {
         await writer.finishWriting()
         if writer.status != .completed {
             try? FileManager.default.removeItem(at: destinationURL)
-            throw RemuxError.assetWriterFailed(writer.error?.localizedDescription ?? "Writer finished with status \(writer.status.rawValue)")
+            throw RemuxError.assetWriterFailed(writer.error?.localizedDescription ?? "Writer finished with status \(writer.status.rawValue)", underlying: writer.error)
         }
     }
 
@@ -288,7 +308,12 @@ public enum NativeMP4Remuxer {
                 audioPES.removeAll(keepingCapacity: true)
             }
 
+            var packetsScanned = 0
             while cursor + 188 <= totalLen {
+                packetsScanned &+= 1
+                if packetsScanned & 0x3FFF == 0 { // about every 3 MB
+                    try Task.checkCancellation()
+                }
                 if base[cursor] != 0x47 {
                     let resynced = findSyncOffset(base: base, count: totalLen, from: cursor)
                     if resynced < 0 { break }
@@ -1422,7 +1447,7 @@ public enum NativeMP4Remuxer {
                                         return
                                     }
                                     if writerBox.value.status != .writing {
-                                        finish(.failure(RemuxError.assetWriterFailed(writerBox.value.error?.localizedDescription ?? "AVAssetWriter stopped writing")))
+                                        finish(.failure(RemuxError.assetWriterFailed(writerBox.value.error?.localizedDescription ?? "AVAssetWriter stopped writing", underlying: writerBox.value.error)))
                                         return
                                     }
                                     let appendResult: Result<Bool, Error> = autoreleasepool {
@@ -1454,7 +1479,7 @@ public enum NativeMP4Remuxer {
                                                 isSync: sample.isSync
                                             )
                                             if !vInBox.value.append(sbuf) {
-                                                return .failure(RemuxError.assetWriterFailed(writerBox.value.error?.localizedDescription ?? "Video append returned false"))
+                                                return .failure(RemuxError.assetWriterFailed(writerBox.value.error?.localizedDescription ?? "Video append returned false", underlying: writerBox.value.error))
                                             }
                                             return .success(true)
                                         } catch {
@@ -1512,7 +1537,7 @@ public enum NativeMP4Remuxer {
                                         return
                                     }
                                     if writerBox.value.status != .writing {
-                                        finish(.failure(RemuxError.assetWriterFailed(writerBox.value.error?.localizedDescription ?? "AVAssetWriter stopped writing")))
+                                        finish(.failure(RemuxError.assetWriterFailed(writerBox.value.error?.localizedDescription ?? "AVAssetWriter stopped writing", underlying: writerBox.value.error)))
                                         return
                                     }
                                     let appendResult: Result<Bool, Error> = autoreleasepool {
@@ -1539,7 +1564,7 @@ public enum NativeMP4Remuxer {
                                                 isSync: true
                                             )
                                             if !aInBox.value.append(sbuf) {
-                                                return .failure(RemuxError.assetWriterFailed(writerBox.value.error?.localizedDescription ?? "Audio append returned false"))
+                                                return .failure(RemuxError.assetWriterFailed(writerBox.value.error?.localizedDescription ?? "Audio append returned false", underlying: writerBox.value.error))
                                             }
                                             return .success(true)
                                         } catch {

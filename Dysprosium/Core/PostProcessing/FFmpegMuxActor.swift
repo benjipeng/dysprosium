@@ -15,13 +15,13 @@ public actor FFmpegMuxActor {
         } == true
     }
 
-    /// Remuxes separate video and audio track files into a unified fast-start MP4 container without re-encoding.
+    /// Remuxes separate video and audio track files into a unified MP4 container without re-encoding.
     public func remux(videoURL: URL, audioURL: URL, destinationURL: URL) async throws {
         try? FileManager.default.removeItem(at: destinationURL)
         try await passthroughAVFoundationMux(videoURL: videoURL, audioURL: audioURL, destinationURL: destinationURL)
     }
 
-    /// Losslessly remuxes a single MPEG-TS stream into a fast-start ISO-BMFF `.mp4` container
+    /// Losslessly remuxes a single MPEG-TS stream into an ISO-BMFF `.mp4` container
     /// via pure native `CoreMedia` + `AVAssetWriter` (`NativeMP4Remuxer`).
     public func remuxSingleStreamToMP4(sourceURL: URL, destinationURL: URL) async throws {
         try? FileManager.default.removeItem(at: destinationURL)
@@ -30,6 +30,13 @@ public actor FFmpegMuxActor {
             return
         }
         try await NativeMP4Remuxer.remuxMPEGTS(from: sourceURL, to: destinationURL)
+    }
+
+    /// Creates the passthrough exporter. Faststart stays off for the reason given on `NativeMP4Remuxer.makeWriter`.
+    static func makePassthroughExporter(for asset: AVAsset) -> AVAssetExportSession? {
+        let exporter = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetPassthrough)
+        exporter?.shouldOptimizeForNetworkUse = false
+        return exporter
     }
 
     private func passthroughAVFoundationMux(videoURL: URL, audioURL: URL, destinationURL: URL) async throws {
@@ -56,10 +63,9 @@ public actor FFmpegMuxActor {
             try compAudio.insertTimeRange(CMTimeRange(start: .zero, duration: effectiveDuration), of: srcAudio, at: .zero)
         }
 
-        guard let exporter = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough) else {
+        guard let exporter = Self.makePassthroughExporter(for: composition) else {
             throw NSError(domain: "Dysprosium.Mux", code: -1, userInfo: [NSLocalizedDescriptionKey: L("Unable to create passthrough muxer")])
         }
-        exporter.shouldOptimizeForNetworkUse = true
         try await exporter.export(to: destinationURL, as: .mp4)
     }
 }

@@ -21,7 +21,7 @@ public struct MediaResolver: Sendable {
         let host = (normalizedHost?.isEmpty == false ? normalizedHost : nil) ?? "remote"
         let pathExt = url.pathExtension.lowercased()
 
-        // 1. Explicit HLS manifest fast path -> outputs native fast-start .mp4
+        // 1. Explicit HLS manifest fast path -> outputs native .mp4
         if MediaURLClassifier.isExplicitHLSURL(url) {
             return Self.makeHLSPlan(sourceURL: url, manifestURL: url, host: host, headers: headers, preferredFilename: preferredFilename)
         }

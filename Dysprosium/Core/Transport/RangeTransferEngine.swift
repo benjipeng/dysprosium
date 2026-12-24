@@ -33,6 +33,8 @@ public struct RangeProgressUpdate: Sendable {
     public let totalBytes: Int64?
     public let activeLanes: Int
     public let slices: [ByteRangeSlice]
+    /// `If-Range` validator for the bytes in `slices`, when the server supplied one.
+    public var ifRangeValidator: String? = nil
 }
 
 public enum RangeTransferError: LocalizedError, Sendable {
@@ -140,9 +142,17 @@ final class SliceCoordinator: @unchecked Sendable {
     private let minimumStealBytes: Int64
     private var nextSliceID: Int
     private var lastProgressReport: ContinuousClock.Instant = .now - .seconds(1)
+    private var ifRangeValidator: String?
 
-    init(totalBytes: Int64, initialLanes: Int, existingSlices: [ByteRangeSlice]?, minimumStealBytes: Int64) {
+    init(
+        totalBytes: Int64,
+        initialLanes: Int,
+        existingSlices: [ByteRangeSlice]?,
+        minimumStealBytes: Int64,
+        ifRangeValidator: String? = nil
+    ) {
         self.minimumStealBytes = minimumStealBytes
+        self.ifRangeValidator = ifRangeValidator
         if let existingSlices, !existingSlices.isEmpty,
            existingSlices.reduce(Int64(0), { $0 + $1.totalBytes }) == totalBytes {
             self.slices = existingSlices.map { slice in
@@ -165,6 +175,14 @@ final class SliceCoordinator: @unchecked Sendable {
             self.slices = built
             self.nextSliceID = laneCount
         }
+    }
+
+    /// Keeps the first validator seen, which describes the earliest bytes on disk.
+    func noteValidator(_ validator: String?) {
+        guard let validator else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        if ifRangeValidator == nil { ifRangeValidator = validator }
     }
 
     /// Assigns an unclaimed incomplete slice, or steals the back half of the largest active straggler.
@@ -269,7 +287,8 @@ final class SliceCoordinator: @unchecked Sendable {
             downloadedBytes: downloaded,
             totalBytes: totalBytes,
             activeLanes: active,
-            slices: slices
+            slices: slices,
+            ifRangeValidator: ifRangeValidator
         )
     }
 
@@ -286,7 +305,8 @@ final class SliceCoordinator: @unchecked Sendable {
             downloadedBytes: min(totalBytes, downloaded),
             totalBytes: totalBytes,
             activeLanes: active,
-            slices: slices
+            slices: slices,
+            ifRangeValidator: ifRangeValidator
         )
     }
 }
@@ -467,29 +487,38 @@ public struct RangeTransferEngine: Sendable {
             totalBytes: totalBytes,
             initialLanes: configuration.maxLanes,
             existingSlices: isFreshStart ? nil : existingSlices,
-            minimumStealBytes: configuration.minimumStealBytes
+            minimumStealBytes: configuration.minimumStealBytes,
+            ifRangeValidator: effectiveIfRange
         )
 
         onProgress(coordinator.snapshot(totalBytes: totalBytes))
 
         let workerCount = min(configuration.maxLanes, max(1, coordinator.snapshot(totalBytes: totalBytes).slices.count))
-        try await withThrowingTaskGroup(of: Void.self) { group in
-            for _ in 0..<workerCount {
-                group.addTask {
-                    try await runWorkerLoop(
-                        url: targetURL,
-                        headers: effectiveHeaders,
-                        session: activeSession,
-                        ifRangeValidator: effectiveIfRange,
-                        writer: writer,
-                        coordinator: coordinator,
-                        totalBytes: totalBytes,
-                        configuration: configuration,
-                        onProgress: onProgress
-                    )
+        do {
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                for _ in 0..<workerCount {
+                    group.addTask {
+                        try await runWorkerLoop(
+                            url: targetURL,
+                            headers: effectiveHeaders,
+                            session: activeSession,
+                            ifRangeValidator: effectiveIfRange,
+                            writer: writer,
+                            coordinator: coordinator,
+                            totalBytes: totalBytes,
+                            configuration: configuration,
+                            onProgress: onProgress
+                        )
+                    }
                 }
+                try await group.waitForAll()
             }
-            try await group.waitForAll()
+        } catch {
+            // Every worker has stopped, so this snapshot is the exact resume cursor. Skip it when the remote
+            // file changed: those slices describe content that is about to be discarded.
+            if case RangeTransferError.remoteResourceModified = error { throw error }
+            onProgress(coordinator.snapshot(totalBytes: totalBytes))
+            throw error
         }
 
         try writer.synchronize()
@@ -809,6 +838,10 @@ public struct RangeTransferEngine: Sendable {
                 userInfo: [NSLocalizedDescriptionKey: L("Expected 206 Partial Content, got HTTP \(http.statusCode)")]
             )
         }
+        coordinator.noteValidator(Self.resolveIfRangeValidator(
+            etag: http.value(forHTTPHeaderField: "ETag"),
+            lastModified: http.value(forHTTPHeaderField: "Last-Modified")
+        ))
 
         let flushSize = 128 * 1024
         var buffer = Data()
@@ -855,7 +888,7 @@ public struct RangeTransferEngine: Sendable {
             if commit.allowedBytes == chunk.count {
                 try writer.write(chunk, at: commit.writeOffset)
             } else {
-                try writer.write(Data(chunk.prefix(commit.allowedBytes)), at: commit.writeOffset)
+                try writer.write(chunk.prefix(commit.allowedBytes), at: commit.writeOffset)
             }
         }
         return commit.reachedSliceEnd
