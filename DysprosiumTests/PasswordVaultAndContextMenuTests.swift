@@ -220,14 +220,15 @@ final class PasswordVaultAndContextMenuTests: XCTestCase {
         let vault = PasswordVaultStore(customStateDirectory: tempDir)
 
         // Multi-tenant PSL isolation
-        let attacker = try XCTUnwrap(await vault.saveCredential(
+        let savedAttacker = await vault.saveCredential(
             profileID: "default",
             siteHost: "attacker.github.io",
             originURL: "https://attacker.github.io/login",
             title: "Attacker Pages",
             username: "alice",
             password: "AttackerPassword!1"
-        ))
+        )
+        let attacker = try XCTUnwrap(savedAttacker)
         XCTAssertEqual(attacker.siteDomain, "attacker.github.io")
         let corpMatches = await vault.matchingEntries(
             forURL: try XCTUnwrap(URL(string: "https://corp.github.io/")),
@@ -241,30 +242,33 @@ final class PasswordVaultAndContextMenuTests: XCTestCase {
         XCTAssertEqual(ownSubMatches.map(\.id), [attacker.id])
 
         // Loopback scheme & port separation
-        let local3000 = try XCTUnwrap(await vault.saveCredential(
+        let savedLocal3000 = await vault.saveCredential(
             profileID: "default",
             siteHost: "localhost",
             originURL: "http://localhost:3000/login",
             title: "Local 3000",
             username: "dev",
             password: "Password3000!"
-        ))
-        let local8080 = try XCTUnwrap(await vault.saveCredential(
+        )
+        let local3000 = try XCTUnwrap(savedLocal3000)
+        let savedLocal8080 = await vault.saveCredential(
             profileID: "default",
             siteHost: "localhost",
             originURL: "http://localhost:8080/login",
             title: "Local 8080",
             username: "dev",
             password: "Password8080!"
-        ))
-        let localHTTPS = try XCTUnwrap(await vault.saveCredential(
+        )
+        let local8080 = try XCTUnwrap(savedLocal8080)
+        let savedLocalHTTPS = await vault.saveCredential(
             profileID: "default",
             siteHost: "localhost",
             originURL: "https://localhost:443/login",
             title: "Local HTTPS",
             username: "dev",
             password: "Password443!"
-        ))
+        )
+        let localHTTPS = try XCTUnwrap(savedLocalHTTPS)
         XCTAssertEqual(local3000.originURL, "http://localhost:3000")
         XCTAssertEqual(local8080.originURL, "http://localhost:8080")
         XCTAssertEqual(localHTTPS.originURL, "https://localhost")
@@ -296,14 +300,15 @@ final class PasswordVaultAndContextMenuTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
         let vault1 = PasswordVaultStore(customStateDirectory: tempDir)
-        let entry = try XCTUnwrap(await vault1.saveCredential(
+        let savedEntry = await vault1.saveCredential(
             profileID: "default",
             siteHost: "vault.example.com",
             originURL: "https://vault.example.com/signin",
             title: "Vault Example",
             username: "owner",
             password: "InitialPassword!1"
-        ))
+        )
+        let entry = try XCTUnwrap(savedEntry)
 
         // Replace `vault_meta.key_canary_v1` with a canary sealed under a different key to
         // simulate a lost/mismatched Keychain or fallback key regardless of test host entitlements.
