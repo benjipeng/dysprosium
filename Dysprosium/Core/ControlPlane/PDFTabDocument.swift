@@ -477,8 +477,12 @@ public final class PDFTabDocument: Identifiable {
     isolated deinit {
         searchTask?.cancel()
         if isTemporaryPreviewFile && !didCleanTemporaryFile {
+            // Capture the URL value so the detached delete never touches `self` after deallocation,
+            // and keep the unlink syscall off the main actor during tab teardown.
             let url = localFileURL
-            try? FileManager.default.removeItem(at: url)
+            Task.detached(priority: .utility) {
+                try? FileManager.default.removeItem(at: url)
+            }
         }
     }
 

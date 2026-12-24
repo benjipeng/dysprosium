@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import os
 import UIKit
 import WebKit
 
@@ -412,15 +413,21 @@ public final class CleanroomBrowserStore {
         }
     }
 
-    public static let maxLiveWebViews = 4
-    public static let maxInactiveProfileLiveWebViews = 1
+    public static var maxLiveWebViews: Int {
+        TabCachingBudget.current(mode: .balanced).maxLiveWebViews
+    }
+    public static var maxInactiveProfileLiveWebViews: Int {
+        TabCachingBudget.current(mode: .balanced).maxInactiveProfileLiveWebViews
+    }
     public static let maxRecentlyClosedTabs = 15
 
     public private(set) var profiles: [BrowserProfile] = [BrowserProfile.makeDefaultProfile()]
     public private(set) var activeProfileID: String = BrowserProfile.defaultID
     public private(set) var tabs: [CleanroomWebKitSession] = []
     public var activeTabID: UUID
-    public private(set) var bookmarks: [BrowserBookmark] = []
+    public private(set) var bookmarks: [BrowserBookmark] = [] {
+        didSet { rebuildBookmarkURLIndex() }
+    }
     public private(set) var favoriteFolders: [BrowserFavoriteFolder] = []
     public private(set) var siteRulesByHost: [String: SiteRuleRecord] = [:]
     private var recentlyClosedTabsByProfile: [String: [RecentlyClosedTab]] = [:]
@@ -518,7 +525,45 @@ public final class CleanroomBrowserStore {
     }
 
     nonisolated public static var persistedAutoWebPageDarkMode: Bool {
-        readSharedBool(forKey: autoWebPageDarkModeDefaultsKey, defaultValue: true)
+        _ = autoWebPageDarkModeCacheInvalidator
+        let snapshot = autoWebPageDarkModeCache.withLock { $0 }
+        if let cached = snapshot.value {
+            return cached
+        }
+        let value = readSharedBool(forKey: autoWebPageDarkModeDefaultsKey, defaultValue: true)
+        autoWebPageDarkModeCache.withLock { state in
+            // Skip caching if a write invalidated the mirror while defaults were being read.
+            if state.generation == snapshot.generation {
+                state.value = value
+            }
+        }
+        return value
+    }
+
+    private struct AutoWebPageDarkModeCacheState: Sendable {
+        var value: Bool?
+        var generation: UInt64
+    }
+
+    /// In-memory mirror of the shared-defaults Auto Dark flag (read several times per navigation).
+    /// Invalidated by any in-process `UserDefaults` write (including `DarkReaderEngine`) and on foreground
+    /// re-entry, the same point where the store re-reads a sibling LiveContainer host's preferences.
+    nonisolated private static let autoWebPageDarkModeCache = OSAllocatedUnfairLock(
+        initialState: AutoWebPageDarkModeCacheState(value: nil, generation: 0)
+    )
+    nonisolated(unsafe) private static let autoWebPageDarkModeCacheInvalidator: NSObjectProtocol = NotificationCenter.default.addObserver(
+        forName: UserDefaults.didChangeNotification,
+        object: nil,
+        queue: nil
+    ) { _ in
+        CleanroomBrowserStore.invalidatePersistedAutoWebPageDarkModeCache()
+    }
+
+    nonisolated internal static func invalidatePersistedAutoWebPageDarkModeCache() {
+        autoWebPageDarkModeCache.withLock { state in
+            state.value = nil
+            state.generation &+= 1
+        }
     }
 
     nonisolated public static var persistedGlobalShieldEnabled: Bool {
@@ -671,22 +716,64 @@ public final class CleanroomBrowserStore {
         }
     }
 
-    private var lastHandledPasteboardChangeCount: Int = -1
-    private var lastObservedDataVersion: Int64 = 0
-    private var tabActivationLRU: [UUID] = []
-    private var lastActiveTabIDByProfile: [String: UUID] = [:]
-    private var parentTabIDByChildID: [UUID: UUID] = [:]
-    private var sharedPrivateWebsiteDataStore: WKWebsiteDataStore?
+    public var tabMemoryMode: TabMemoryMode {
+        didSet {
+            guard oldValue != tabMemoryMode else { return }
+            LiveContainerEnvironment.sharedDefaults.set(tabMemoryMode.rawValue, forKey: TabMemoryMode.defaultsKey)
+            enforceLiveWebViewBudget(aggressive: false)
+            restartIdleHibernationLoopIfNeeded()
+        }
+    }
+
+    /// Optional explicit budget override for deterministic unit testing across macOS/iOS memory tiers.
+    public var tabBudgetOverride: TabCachingBudget? {
+        didSet {
+            guard oldValue != tabBudgetOverride else { return }
+            enforceLiveWebViewBudget(aggressive: false)
+            restartIdleHibernationLoopIfNeeded()
+        }
+    }
+
+    /// Effective runtime tab-caching budget derived from `tabMemoryMode`, platform, and physical memory.
+    public var effectiveTabBudget: TabCachingBudget {
+        tabBudgetOverride ?? TabCachingBudget.current(mode: tabMemoryMode)
+    }
+
+    @ObservationIgnored private var lastHandledPasteboardChangeCount: Int = -1
+    @ObservationIgnored private var lastObservedDataVersion: Int64 = 0
+    @ObservationIgnored private var tabActivationLRU: [UUID] = []
+    @ObservationIgnored private var lastActiveTabIDByProfile: [String: UUID] = [:]
+    @ObservationIgnored private var parentTabIDByChildID: [UUID: UUID] = [:]
+    @ObservationIgnored private var openerProtectionDeadlinesByChildID: [UUID: Date] = [:]
+    @ObservationIgnored internal var nowProvider: () -> Date = Date.init
+    @ObservationIgnored private var idleHibernationTask: Task<Void, Never>?
+    @ObservationIgnored private let openTabsWriteQueue = DispatchQueue(
+        label: "com.appautomaton.dysprosium.open-tabs-writer",
+        qos: .utility
+    )
+    private struct LiveTabStateSignature: Equatable {
+        let urlString: String
+        let pageTitle: String
+        let canGoBack: Bool
+        let canGoForward: Bool
+        let isHibernated: Bool
+    }
+    @ObservationIgnored private var lastLiveInteractionStateFlushAt: Date?
+    @ObservationIgnored private var lastFlushedLiveTabSignatures: [UUID: LiveTabStateSignature] = [:]
+    @ObservationIgnored private var sharedPrivateWebsiteDataStore: WKWebsiteDataStore?
     private let dataStoreRegistry = ProfileWebsiteDataStoreRegistry()
-    private var isSyncingProfilePreferences: Bool = false
-    private var lifecycleObserverTokens: [NSObjectProtocol] = []
-    private var pendingTabsPersistTasksByProfile: [String: Task<Void, Never>] = [:]
-    private var pendingOpenTabsSnapshotsByProfile: [String: [PersistedOpenTab]] = [:]
-    private var pendingProfileUpsertTasks: [String: Task<Void, Never>] = [:]
-    private var pendingProfileUpserts: [String: BrowserProfile] = [:]
-    private var initialHydrationTask: Task<Void, Never>?
-    private var lazyOrphanGCTask: Task<Void, Never>?
+    @ObservationIgnored private var isSyncingProfilePreferences: Bool = false
+    @ObservationIgnored private var lifecycleObserverTokens: [NSObjectProtocol] = []
+    @ObservationIgnored private var pendingTabsPersistTasksByProfile: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var pendingOpenTabsSnapshotsByProfile: [String: [PersistedOpenTab]] = [:]
+    @ObservationIgnored private var pendingProfileUpsertTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var pendingProfileUpserts: [String: BrowserProfile] = [:]
+    @ObservationIgnored private var initialHydrationTask: Task<Void, Never>?
+    @ObservationIgnored private var lazyOrphanGCTask: Task<Void, Never>?
     private var bookmarksByFolderIndex: [String?: [BrowserBookmark]] = [:]
+    /// Normalized URL key -> first matching bookmark (array order), rebuilt whenever `bookmarks` changes.
+    /// Stays observable so views calling `isBookmarked(urlString:)` keep tracking bookmark edits.
+    private var bookmarksByNormalizedURL: [String: BrowserBookmark] = [:]
     private var bookmarkCountsByProfileID: [String: Int] = [:]
     private var siteRulesByProfileID: [String: [String: SiteRuleRecord]] = [:]
     /// Ephemeral per-site rules for Private Browsing tabs — never written to `browser.sqlite3`
@@ -730,6 +817,7 @@ public final class CleanroomBrowserStore {
         self.customSearchTemplate = BrowserSearchEngine.persistedCustomTemplate
         self.pdfAppearanceMode = PDFAppearanceMode.persistedCurrent
         self.pdfDisplayLayoutMode = PDFDisplayLayoutMode.persistedCurrent
+        self.tabMemoryMode = TabMemoryMode.persistedCurrent
 
         // Seed a single lightweight dormant tab (zero `WKWebView` allocation until accessed/hydrated).
         let initialID = UUID()
@@ -748,6 +836,18 @@ public final class CleanroomBrowserStore {
                 for p in loadedProfiles {
                     allRules[p.id] = dbStore.loadAllSiteRules(profileID: p.id)
                 }
+                // Skip every dormant tab's `interaction_state` BLOB (up to 512 KB each); only the tab that
+                // hydrates immediately gets its blob here, the rest load lazily on first activation.
+                var openTabs = dbStore.loadOpenTabs(profileID: nil, includeInteractionState: false)
+                if let activeIdx = openTabs.firstIndex(where: {
+                    $0.profileID == resolvedID && $0.isActive && $0.isInteractionStateDeferred
+                }) {
+                    let rec = openTabs[activeIdx]
+                    if let blob = dbStore.loadOpenTabInteractionState(tabID: rec.id, expectedURL: rec.urlString) {
+                        openTabs[activeIdx].interactionStateData = blob
+                        openTabs[activeIdx].isInteractionStateDeferred = false
+                    }
+                }
                 return SQLiteHydrationSnapshot(
                     profiles: loadedProfiles,
                     resolvedActiveProfileID: resolvedID,
@@ -755,7 +855,7 @@ public final class CleanroomBrowserStore {
                     bookmarks: dbStore.loadBookmarks(profileID: resolvedID),
                     bookmarkCountsByProfile: dbStore.bookmarkCountsByProfile(),
                     totalHistoryCount: dbStore.totalCount(profileID: resolvedID),
-                    openTabs: dbStore.loadOpenTabs(profileID: nil),
+                    openTabs: openTabs,
                     siteRulesByProfile: allRules,
                     dataVersion: dbStore.dataVersion()
                 )
@@ -784,14 +884,28 @@ public final class CleanroomBrowserStore {
             nc.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     SystemProxyBridge.syncAllTrackedDataStoresAsync()
-                    self?.refreshFromSharedStoreIfChanged()
+                    // A sibling LiveContainer host may have flipped Auto Dark while we were backgrounded.
+                    Self.invalidatePersistedAutoWebPageDarkModeCache()
+                    guard let self else { return }
+                    let persistedTabMode = TabMemoryMode.persistedCurrent
+                    if persistedTabMode != self.tabMemoryMode {
+                        self.tabMemoryMode = persistedTabMode
+                    }
+                    self.refreshFromSharedStoreIfChanged()
+                    _ = self.hibernateIdleTabs()
+                    self.ensureIdleHibernationLoopRunning()
                 }
             }
         )
         #if targetEnvironment(macCatalyst)
         lifecycleObserverTokens.append(
-            nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
+            nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
                 SystemProxyBridge.syncAllTrackedDataStoresAsync()
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    _ = self.hibernateIdleTabs()
+                    self.ensureIdleHibernationLoopRunning()
+                }
             }
         )
         #endif
@@ -802,40 +916,67 @@ public final class CleanroomBrowserStore {
                     for tab in self.tabs {
                         tab.syncWebViewInterfaceStyle()
                     }
-                    for tab in self.privateTabs {
-                        tab.syncWebViewInterfaceStyle()
-                    }
                 }
             }
         )
         let dbForFlush = self.sqliteStore
-        for name in [UIApplication.willResignActiveNotification, UIApplication.didEnterBackgroundNotification] {
+        var flushNotificationNames: [Notification.Name] = [
+            UIApplication.willResignActiveNotification,
+            UIApplication.didEnterBackgroundNotification
+        ]
+        #if targetEnvironment(macCatalyst)
+        flushNotificationNames.append(UIApplication.willTerminateNotification)
+        #endif
+        for name in flushNotificationNames {
             lifecycleObserverTokens.append(
                 nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                     MainActor.assumeIsolated {
-                        let pendingTabs = self?.drainPendingOpenTabsSnapshots() ?? [:]
-                        let pendingProfiles = self?.drainPendingProfileUpserts() ?? []
+                        guard let self else { return }
+                        if name == UIApplication.didEnterBackgroundNotification {
+                            self.stopIdleHibernationLoop()
+                        }
+                        #if targetEnvironment(macCatalyst)
+                        let forceLiveCapture = (name != UIApplication.willResignActiveNotification)
+                        let shouldCheckpointTruncate = (name != UIApplication.willResignActiveNotification)
+                        let pendingTabs = self.captureSnapshotsForBackgroundFlush(forceLiveCapture: forceLiveCapture)
+                        let pendingProfiles = self.drainPendingProfileUpserts()
+                        #else
+                        let forceLiveCapture = (name == UIApplication.didEnterBackgroundNotification)
+                        let pendingTabs = self.captureSnapshotsForBackgroundFlush(forceLiveCapture: forceLiveCapture)
+                        let pendingProfiles = self.drainPendingProfileUpserts()
+                        let hasDirtyWrites = !pendingTabs.isEmpty || !pendingProfiles.isEmpty
+                        let shouldCheckpointTruncate = (name != UIApplication.willResignActiveNotification) || hasDirtyWrites
+                        #endif
+                        if pendingTabs.isEmpty && pendingProfiles.isEmpty && !shouldCheckpointTruncate {
+                            return
+                        }
                         let bgGuard = BrowserBackgroundTaskGuard()
                         bgGuard.begin(name: "DysprosiumBrowserSQLiteFlush")
-                        Task.detached(priority: .utility) {
+                        self.openTabsWriteQueue.async {
                             for profile in pendingProfiles {
                                 dbForFlush.upsertProfile(profile, checkpoint: false)
                             }
                             for (pid, records) in pendingTabs {
                                 dbForFlush.saveOpenTabs(records, forProfileID: pid)
                             }
-                            dbForFlush.flushForBackground()
-                            await bgGuard.end()
+                            if shouldCheckpointTruncate {
+                                dbForFlush.flushForBackground()
+                            }
+                            Task { @MainActor in
+                                bgGuard.end()
+                            }
                         }
                     }
                 }
             )
         }
+        ensureIdleHibernationLoopRunning()
     }
 
     isolated deinit {
         initialHydrationTask?.cancel()
         lazyOrphanGCTask?.cancel()
+        idleHibernationTask?.cancel()
         for task in pendingTabsPersistTasksByProfile.values {
             task.cancel()
         }
@@ -845,6 +986,102 @@ public final class CleanroomBrowserStore {
         for token in lifecycleObserverTokens {
             NotificationCenter.default.removeObserver(token)
         }
+    }
+
+    private func stopIdleHibernationLoop() {
+        idleHibernationTask?.cancel()
+        idleHibernationTask = nil
+    }
+
+    private func ensureIdleHibernationLoopRunning() {
+        guard effectiveTabBudget.idleHibernationInterval != nil else {
+            stopIdleHibernationLoop()
+            return
+        }
+        guard idleHibernationTask == nil || idleHibernationTask?.isCancelled == true else {
+            return
+        }
+        idleHibernationTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(300))
+                guard !Task.isCancelled, let self else { break }
+                await self.refreshBackgroundAudibleMediaStatesIfNeeded()
+                guard !Task.isCancelled else { break }
+                _ = self.hibernateIdleTabs()
+            }
+        }
+    }
+
+    private func restartIdleHibernationLoopIfNeeded() {
+        stopIdleHibernationLoop()
+        ensureIdleHibernationLoopRunning()
+    }
+
+    /// Re-probes background tabs that previously latched `lastKnownHasAudibleMedia == true` so media that
+    /// has since ended or paused stops blocking idle hibernation or budget eviction indefinitely.
+    private func refreshBackgroundAudibleMediaStatesIfNeeded() async {
+        let activeID = activeTabID
+        let candidates = tabs.filter { $0.id != activeID && $0.hasLiveWebView && $0.lastKnownHasAudibleMedia }
+        for tab in candidates {
+            guard !Task.isCancelled else { break }
+            _ = await tab.refreshMediaPlaybackState()
+            if activeTabID != tab.id && !tab.lastKnownHasAudibleMedia {
+                tab.setMediaPlaybackSuspended(true)
+            }
+        }
+    }
+
+    /// Captures pending open-tab writes plus (when due/forced) live `interactionState` blobs for profiles with live tabs
+    /// before resigning/backgrounding/terminating so reopening the app restores back/forward history cleanly.
+    /// Never writes before `isHydrated == true` to prevent bootstrap state from clobbering persisted SQLite tabs.
+    public func captureSnapshotsForBackgroundFlush(forceLiveCapture: Bool = true) -> [String: [PersistedOpenTab]] {
+        guard isHydrated else { return [:] }
+        let openTabIDs = Set(tabs.map(\.id))
+        lastFlushedLiveTabSignatures = lastFlushedLiveTabSignatures.filter { openTabIDs.contains($0.key) }
+        var snapshots = drainPendingOpenTabsSnapshots()
+        let now = nowProvider()
+        let shouldCaptureLive: Bool = {
+            if forceLiveCapture { return true }
+            guard let lastFlush = lastLiveInteractionStateFlushAt else { return true }
+            return now.timeIntervalSince(lastFlush) >= 60
+        }()
+        guard shouldCaptureLive else {
+            return snapshots
+        }
+        lastLiveInteractionStateFlushAt = now
+        let liveProfileIDs = Set(tabs.compactMap { (!$0.isPrivate && $0.hasLiveWebView) ? $0.profileID : nil })
+        for pid in liveProfileIDs {
+            let result = buildOpenTabsSnapshotResult(forProfileID: pid, captureLiveInteractionState: true)
+            if result.didCaptureDirtyLiveState || snapshots[pid] != nil {
+                snapshots[pid] = result.records
+            }
+        }
+        return snapshots
+    }
+
+    private func runSerializedOpenTabsWrite<T: Sendable>(
+        _ work: @escaping @Sendable () -> T
+    ) async -> T {
+        await withCheckedContinuation { continuation in
+            openTabsWriteQueue.async {
+                continuation.resume(returning: work())
+            }
+        }
+    }
+
+    /// Deterministically drains any pending debounced open-tab writes and awaits completion of the
+    /// serialized SQLite writer queue (used by tests and explicit flush paths).
+    public func flushPendingOpenTabsWrites() async {
+        guard isHydrated else { return }
+        let snapshots = drainPendingOpenTabsSnapshots()
+        let db = sqliteStore
+        let version: Int64 = await runSerializedOpenTabsWrite {
+            for (pid, records) in snapshots {
+                db.saveOpenTabs(records, forProfileID: pid)
+            }
+            return db.dataVersion()
+        }
+        lastObservedDataVersion = version
     }
 
     private func drainPendingOpenTabsSnapshots() -> [String: [PersistedOpenTab]] {
@@ -915,8 +1152,12 @@ public final class CleanroomBrowserStore {
                 }
                 var builtTabs: [CleanroomWebKitSession] = []
                 var chosenActiveForActiveProfile: UUID?
-                for rec in persistedTabs {
+                // Preserve pinned-before-unpinned invariant per profile even if loaded from legacy sort orders.
+                let orderedPersisted = Self.orderPersistedTabsPinnedFirst(persistedTabs)
+                let now = nowProvider()
+                for rec in orderedPersisted {
                     let session = makeSession(id: rec.id, isPrivate: false, profileID: rec.profileID)
+                    session.isPinned = rec.isPinned
                     builtTabs.append(session)
                     if rec.isActive {
                         lastActiveTabIDByProfile[rec.profileID] = session.id
@@ -938,14 +1179,22 @@ public final class CleanroomBrowserStore {
                 self.lastActiveTabIDByProfile[resolvedProfileID] = targetActiveID
                 self.tabActivationLRU = builtTabs.map(\.id).filter { $0 != targetActiveID } + [targetActiveID]
 
-                for (idx, session) in builtTabs.enumerated() where idx < persistedTabs.count {
-                    let saved = persistedTabs[idx]
+                for (idx, session) in builtTabs.enumerated() where idx < orderedPersisted.count {
+                    let saved = orderedPersisted[idx]
                     if !saved.urlString.isEmpty {
                         if session.id == targetActiveID {
-                            // Hydrate ONLY the active profile's active tab at cold launch.
-                            session.load(urlString: saved.urlString)
+                            // Hydrate ONLY the active profile's active tab at cold launch,
+                            // restoring its serialized back/forward stack when available.
+                            session.lastDeactivatedAt = nil
+                            if saved.hasPersistedInteractionState {
+                                stageDeferredRestore(session, from: saved)
+                                session.hydrateDeferredURLIfNeeded()
+                            } else {
+                                session.load(urlString: saved.urlString)
+                            }
                         } else {
-                            session.stageDeferredRestore(urlString: saved.urlString, title: saved.title)
+                            session.lastDeactivatedAt = now
+                            stageDeferredRestore(session, from: saved)
                         }
                     }
                 }
@@ -965,12 +1214,32 @@ public final class CleanroomBrowserStore {
                         rebuilt.load(urlString: pendingURL)
                     }
                 }
-                // Preserve the tab the user already started using; append persisted tabs dormantly.
+                // Preserve the tab the user already started using; merge persisted tabs dormantly
+                // while upholding pinned-before-unpinned ordering within each profile.
                 let existingIDs = Set(tabs.map(\.id))
-                for saved in persistedTabs where !existingIDs.contains(saved.id) && !saved.urlString.isEmpty {
+                let now = nowProvider()
+                for saved in Self.orderPersistedTabsPinnedFirst(persistedTabs) where !existingIDs.contains(saved.id) && !saved.urlString.isEmpty {
                     let session = makeSession(id: saved.id, isPrivate: false, profileID: saved.profileID)
-                    session.stageDeferredRestore(urlString: saved.urlString, title: saved.title)
-                    tabs.append(session)
+                    session.isPinned = saved.isPinned
+                    session.lastDeactivatedAt = now
+                    stageDeferredRestore(session, from: saved)
+                    if saved.isPinned {
+                        let sameScopePinned = tabs.indices.filter {
+                            !tabs[$0].isPrivate && tabs[$0].profileID == saved.profileID && tabs[$0].isPinned
+                        }
+                        let sameScopeAny = tabs.indices.filter {
+                            !tabs[$0].isPrivate && tabs[$0].profileID == saved.profileID
+                        }
+                        if let lastPinned = sameScopePinned.last {
+                            tabs.insert(session, at: lastPinned + 1)
+                        } else if let firstInScope = sameScopeAny.first {
+                            tabs.insert(session, at: firstInScope)
+                        } else {
+                            tabs.append(session)
+                        }
+                    } else {
+                        tabs.append(session)
+                    }
                     tabActivationLRU.insert(session.id, at: 0)
                 }
             }
@@ -993,6 +1262,25 @@ public final class CleanroomBrowserStore {
         self.isHydrated = true
         self.historyRevision &+= 1
         scheduleLazyOrphanStoreGC()
+    }
+
+    /// Stages a persisted record on a dormant session; when the record's `interaction_state` was deferred,
+    /// wires a single-row SQLite loader that runs only if/when the tab is actually hydrated.
+    private func stageDeferredRestore(_ session: CleanroomWebKitSession, from record: PersistedOpenTab) {
+        session.stageDeferredRestore(
+            urlString: record.urlString,
+            title: record.title,
+            interactionStateData: record.interactionStateData
+        )
+        guard record.isInteractionStateDeferred,
+              record.interactionStateData?.isEmpty != false,
+              !record.urlString.isEmpty else { return }
+        let db = sqliteStore
+        let tabID = record.id
+        let expectedURL = record.urlString
+        session.interactionStateLoader = {
+            db.loadOpenTabInteractionState(tabID: tabID, expectedURL: expectedURL)
+        }
     }
 
     private func scheduleLazyOrphanStoreGC() {
@@ -1080,7 +1368,7 @@ public final class CleanroomBrowserStore {
                     bookmarkCounts: db.bookmarkCountsByProfile(),
                     totalHistory: db.totalCount(profileID: resolvedID),
                     siteRulesByProfile: allRules,
-                    openTabs: db.loadOpenTabs(profileID: nil),
+                    openTabs: db.loadOpenTabs(profileID: nil, includeInteractionState: false),
                     version: db.dataVersion()
                 )
             }.value
@@ -1132,21 +1420,29 @@ public final class CleanroomBrowserStore {
                 guard !hasAnyLiveTab, let remoteRecords = tabsByProfile[p.id], !remoteRecords.isEmpty else {
                     continue
                 }
+                let orderedRemote = Self.orderPersistedTabsPinnedFirst(remoteRecords)
                 let existingIDs = existingTabs.map(\.id)
-                let remoteIDs = remoteRecords.map(\.id)
+                let remoteIDs = orderedRemote.map(\.id)
                 let existingURLs = existingTabs.map(\.currentURLString)
-                let remoteURLs = remoteRecords.map(\.urlString)
-                guard existingIDs != remoteIDs || existingURLs != remoteURLs else { continue }
+                let remoteURLs = orderedRemote.map(\.urlString)
+                let existingPins = existingTabs.map(\.isPinned)
+                let remotePins = orderedRemote.map(\.isPinned)
+                guard existingIDs != remoteIDs || existingURLs != remoteURLs || existingPins != remotePins else { continue }
 
                 for victim in existingTabs {
                     victim.teardown()
                     self.tabActivationLRU.removeAll { $0 == victim.id }
+                    self.parentTabIDByChildID.removeValue(forKey: victim.id)
+                    self.openerProtectionDeadlinesByChildID.removeValue(forKey: victim.id)
                 }
                 self.tabs.removeAll { !$0.isPrivate && $0.profileID == p.id }
-                for rec in remoteRecords {
+                let now = self.nowProvider()
+                for rec in orderedRemote {
                     let session = self.makeSession(id: rec.id, isPrivate: false, profileID: p.id)
+                    session.isPinned = rec.isPinned
+                    session.lastDeactivatedAt = now
                     if !rec.urlString.isEmpty {
-                        session.stageDeferredRestore(urlString: rec.urlString, title: rec.title)
+                        self.stageDeferredRestore(session, from: rec)
                     }
                     self.tabs.append(session)
                     self.tabActivationLRU.insert(session.id, at: 0)
@@ -1225,11 +1521,14 @@ public final class CleanroomBrowserStore {
             }()
 
             if activeTabID != targetTab.id {
-                departing.capturePreviewSnapshot()
+                captureDepartingPreviewSnapshot(departing)
+                departing.lastDeactivatedAt = nowProvider()
                 suspendDepartingTabIfNotPlaying(departing)
                 activeTabID = targetTab.id
                 touchTabLRU(targetTab.id)
                 lastActiveTabIDByProfile[targetProfileID] = targetTab.id
+                targetTab.lastDeactivatedAt = nil
+                targetTab.wasLoadedInBackgroundWithoutActivation = false
                 targetTab.setMediaPlaybackSuspended(false)
                 targetTab.hydrateDeferredURLIfNeeded()
                 targetTab.syncDeferredSettingsIfNeeded(
@@ -1464,8 +1763,10 @@ public final class CleanroomBrowserStore {
             tab.teardown()
             tabActivationLRU.removeAll { $0 == tab.id }
             parentTabIDByChildID.removeValue(forKey: tab.id)
+            openerProtectionDeadlinesByChildID.removeValue(forKey: tab.id)
         }
         parentTabIDByChildID = parentTabIDByChildID.filter { !victimIDs.contains($0.value) }
+        openerProtectionDeadlinesByChildID = openerProtectionDeadlinesByChildID.filter { parentTabIDByChildID[$0.key] != nil }
         tabs.removeAll { !$0.isPrivate && $0.profileID == targetProfileID }
         recentlyClosedTabsByProfile.removeValue(forKey: targetProfileID)
         lastActiveTabIDByProfile.removeValue(forKey: targetProfileID)
@@ -1489,6 +1790,7 @@ public final class CleanroomBrowserStore {
         if let storeUUID {
             await dataStoreRegistry.removeStore(forIdentifier: storeUUID)
         }
+        await PasswordVaultStore.shared.deleteAll(forProfileID: targetProfileID)
     }
 
     public func bookmarkCount(forProfileID id: String) -> Int {
@@ -1517,13 +1819,56 @@ public final class CleanroomBrowserStore {
         tabs.reduce(0) { $0 + ($1.hasLiveWebView ? 1 : 0) }
     }
 
-    // MARK: - Shared Ephemeral Private Store & LRU WebView Hibernation
+    /// Number of tabs currently sleeping (`hibernated` or `deferred` with zero backing `WKWebView`).
+    public var sleepingTabCount: Int {
+        tabs.reduce(0) { $0 + ($1.lifecycleState.isSleeping ? 1 : 0) }
+    }
+
+    /// Number of inactive live tabs that can be safely put to sleep right now (unpinned, non-exempt, non-active).
+    /// Strictly read-only (safe to evaluate inside SwiftUI `body` with zero `@Observable` mutations).
+    public var eligibleBackgroundSleepTabCount: Int {
+        let now = nowProvider()
+        let protectedOpeners = activeProtectedOpenerIDs(at: now)
+        return tabs.reduce(0) { acc, tab in
+            guard tab.id != activeTabID,
+                  tab.canBePutToSleep,
+                  !tab.isPinned,
+                  !protectedOpeners.contains(tab.id),
+                  hasActiveDownloadForTab?(tab.id) != true,
+                  !tab.isExemptFromHibernation else {
+                return acc
+            }
+            return acc + 1
+        }
+    }
+
+    // MARK: - Shared Ephemeral Private Store & Tiered LRU WebView Hibernation
+
+    private static func orderPersistedTabsPinnedFirst(_ records: [PersistedOpenTab]) -> [PersistedOpenTab] {
+        var result: [PersistedOpenTab] = []
+        result.reserveCapacity(records.count)
+        var seenProfiles: [String] = []
+        var grouped: [String: [PersistedOpenTab]] = [:]
+        for rec in records {
+            if grouped[rec.profileID] == nil {
+                seenProfiles.append(rec.profileID)
+            }
+            grouped[rec.profileID, default: []].append(rec)
+        }
+        for pid in seenProfiles {
+            guard let group = grouped[pid] else { continue }
+            result.append(contentsOf: group.filter(\.isPinned))
+            result.append(contentsOf: group.filter { !$0.isPinned })
+        }
+        return result
+    }
 
     private func acquireSharedPrivateWebsiteDataStore() -> WKWebsiteDataStore {
         if let existing = sharedPrivateWebsiteDataStore {
             return existing
         }
         let created = WKWebsiteDataStore.nonPersistent()
+        SystemProxyBridge.sync(dataStore: created)
         sharedPrivateWebsiteDataStore = created
         return created
     }
@@ -1548,14 +1893,68 @@ public final class CleanroomBrowserStore {
         tabActivationLRU.append(id)
     }
 
-    /// Hibernates oldest inactive `WKWebView`s when live WebViews exceed `maxLiveWebViews` (`4`) or `1` under memory pressure,
-    /// AND caps idle live WebViews across inactive profiles to `<= 1` (`0` under memory pressure) so toggling back
-    /// between your two most recent profiles (`Personal ↔ Work`) is instant while 3–6 profiles never multiply WebContent RAM.
-    /// Always exempts the active tab, tabs with active downloads, and active-profile tabs with live media/PiP/fullscreen/camera/mic.
-    public func enforceLiveWebViewBudget(aggressive: Bool = false) {
+    /// Places a freshly background-opened tab (`⌘+Click` / middle-click) right behind the active tab
+    /// in recency order so queuing several links never immediately evicts the link opened seconds earlier.
+    private func insertBackgroundTabInLRU(_ id: UUID) {
+        tabActivationLRU.removeAll { $0 == id }
+        if let activeIdx = tabActivationLRU.firstIndex(of: activeTabID) {
+            tabActivationLRU.insert(id, at: activeIdx)
+        } else {
+            tabActivationLRU.append(id)
+        }
+    }
+
+    /// Pure, read-only lookup of opener tab IDs still within their time-bounded `window.open` / OAuth window.
+    /// Never mutates state so SwiftUI view evaluation (`eligibleBackgroundSleepTabCount`) remains side-effect free.
+    private func activeProtectedOpenerIDs(at now: Date) -> Set<UUID> {
+        var protectedParents: Set<UUID> = []
+        for (childID, parentID) in parentTabIDByChildID {
+            if let deadline = openerProtectionDeadlinesByChildID[childID], deadline > now {
+                protectedParents.insert(parentID)
+            }
+        }
+        return protectedParents
+    }
+
+    private func pruneExpiredOpenerProtections(at now: Date) {
+        openerProtectionDeadlinesByChildID = openerProtectionDeadlinesByChildID.filter { childID, deadline in
+            parentTabIDByChildID[childID] != nil && deadline > now
+        }
+    }
+
+    /// Computes insertion index for a new unpinned child/duplicate tab so it stays adjacent to `anchorID`
+    /// without ever wedging an unpinned tab ahead of any pinned tab in the same scope.
+    private func insertionIndexForUnpinnedTab(
+        after anchorID: UUID?,
+        isPrivate: Bool,
+        profileID: String?
+    ) -> Int {
+        let sameScopeIndices = tabs.indices.filter {
+            tabs[$0].isPrivate == isPrivate && tabs[$0].profileID == profileID
+        }
+        let afterLastPinnedIndex: Int? = sameScopeIndices.last(where: { tabs[$0].isPinned }).map { $0 + 1 }
+
+        if let anchorID, let anchorIdx = tabs.firstIndex(where: { $0.id == anchorID }) {
+            let proposed = anchorIdx + 1
+            if let minAfterPinned = afterLastPinnedIndex {
+                return max(proposed, minAfterPinned)
+            }
+            return proposed
+        }
+        return tabs.count
+    }
+
+    /// Hibernates oldest inactive `WKWebView`s according to the resolved platform/RAM `effectiveTabBudget`:
+    /// - Pass 1: Enforces inactive-profile live cap on non-pinned, non-exempt tabs.
+    /// - Pass 2: Enforces global live cap across all profiles + Private on non-pinned, non-exempt tabs.
+    /// - Pass 3 (`aggressive` OS memory pressure only): Reclaims oldest inactive pinned tabs ONLY if
+    ///   pinned + active tabs alone still exceed `aggressiveMemoryWarningCap` (preserving `isPinned` & `interactionState`).
+    public func enforceLiveWebViewBudget(aggressive: Bool = false, now: Date? = nil) {
+        let referenceNow = now ?? nowProvider()
+        pruneExpiredOpenerProtections(at: referenceNow)
+        let budget = effectiveTabBudget
         let tabByID = Dictionary(uniqueKeysWithValues: tabs.map { ($0.id, $0) })
-        // Drop permanent `window.open` opener protection under memory pressure so old openers cannot defeat Jetsam relief.
-        let protectedParentIDs: Set<UUID> = aggressive ? [] : Set(parentTabIDByChildID.values)
+        let protectedParentIDs: Set<UUID> = aggressive ? [] : activeProtectedOpenerIDs(at: referenceNow)
         let lruSet = Set(tabActivationLRU)
         let missingFromLRU = tabs.map(\.id).filter { !lruSet.contains($0) }
         let orderedCandidates = missingFromLRU + tabActivationLRU
@@ -1564,28 +1963,46 @@ public final class CleanroomBrowserStore {
         let activeBucketIsPrivate = activeTab.isPrivate
         let activeBucketProfileID = activeTab.profileID
 
-        func isHibernationExempt(_ tab: CleanroomWebKitSession, isInactiveProfile: Bool) -> Bool {
+        func isHardProtected(_ tab: CleanroomWebKitSession) -> Bool {
+            if tab.id == activeTabID {
+                return true
+            }
             if hasActiveDownloadForTab?(tab.id) == true || tab.hasActiveWKDownload || tab.hasActiveDownload {
                 return true
             }
-            if aggressive || isInactiveProfile {
-                // Under memory pressure or across inactive profiles, do not let latched autoplay `.playing`
-                // block reclamation; only protect active fullscreen / camera / microphone / PiP capture.
-                if let wv = tab.liveWebViewIfLoaded,
-                   (wv.fullscreenState != .notInFullscreen || wv.cameraCaptureState != .none || wv.microphoneCaptureState != .none) {
-                    return true
-                }
+            if let wv = tab.liveWebViewIfLoaded,
+               (wv.fullscreenState != .notInFullscreen || wv.cameraCaptureState != .none || wv.microphoneCaptureState != .none) {
+                return true
+            }
+            return false
+        }
+
+        func isHibernationExempt(_ tab: CleanroomWebKitSession, isInactiveProfile: Bool) -> Bool {
+            if isHardProtected(tab) {
+                return true
+            }
+            // Keep pinned tabs protected through Pass 1 & Pass 2 even under `aggressive` memory warnings
+            // so all unpinned tabs are always reclaimed before Pass 3 touches any pinned tab.
+            if tab.isPinned {
+                return true
+            }
+            if aggressive {
                 return false
+            }
+            if isInactiveProfile {
+                return tab.lastKnownHasAudibleMedia && !tab.wasLoadedInBackgroundWithoutActivation
             }
             return tab.isExemptFromHibernation
         }
 
-        // Pass 1: Enforce inactive-profile idle live WebView cap (`<= 1` normal, `0` aggressive).
-        let inactiveProfileCap = aggressive ? 0 : Self.maxInactiveProfileLiveWebViews
+        // Pass 1: Enforce inactive-profile idle live WebView cap (`budget.maxInactiveProfileLiveWebViews`, or `0` under memory pressure).
+        let inactiveProfileCap = aggressive ? 0 : budget.maxInactiveProfileLiveWebViews
         var inactiveProfileLiveCount = tabs.reduce(0) { acc, tab in
             let sameBucket = (tab.isPrivate == activeBucketIsPrivate && tab.profileID == activeBucketProfileID)
             return acc + ((!sameBucket && tab.hasLiveWebView) ? 1 : 0)
         }
+        var hibernatedProfileIDs: Set<String> = []
+
         if inactiveProfileLiveCount > inactiveProfileCap {
             for candidateID in orderedCandidates {
                 guard inactiveProfileLiveCount > inactiveProfileCap else { break }
@@ -1601,34 +2018,242 @@ public final class CleanroomBrowserStore {
                 }
                 candidate.hibernateWebView()
                 inactiveProfileLiveCount -= 1
+                if !candidate.isPrivate, candidate.activePDF == nil, let pid = candidate.profileID {
+                    hibernatedProfileIDs.insert(pid)
+                }
             }
         }
 
-        // Pass 2: Enforce global live WebView cap across all profiles + Private combined.
-        let budget = aggressive ? 1 : Self.maxLiveWebViews
+        // Pass 2: Enforce global live WebView cap across all profiles + Private combined (evicting unpinned tabs first).
+        let globalCap = aggressive ? budget.aggressiveMemoryWarningCap : budget.maxLiveWebViews
         var currentLiveCount = liveWebViewCount
-        guard currentLiveCount > budget else { return }
-
-        for candidateID in orderedCandidates {
-            guard currentLiveCount > budget else { break }
-            guard candidateID != activeTabID,
-                  !protectedParentIDs.contains(candidateID),
-                  let candidate = tabByID[candidateID],
-                  candidate.hasLiveWebView else {
-                continue
+        if currentLiveCount > globalCap {
+            for candidateID in orderedCandidates {
+                guard currentLiveCount > globalCap else { break }
+                guard candidateID != activeTabID,
+                      !protectedParentIDs.contains(candidateID),
+                      let candidate = tabByID[candidateID],
+                      candidate.hasLiveWebView else {
+                    continue
+                }
+                let sameBucket = (candidate.isPrivate == activeBucketIsPrivate && candidate.profileID == activeBucketProfileID)
+                if isHibernationExempt(candidate, isInactiveProfile: !sameBucket) {
+                    continue
+                }
+                candidate.hibernateWebView()
+                currentLiveCount -= 1
+                if !candidate.isPrivate, candidate.activePDF == nil, let pid = candidate.profileID {
+                    hibernatedProfileIDs.insert(pid)
+                }
             }
-            let sameBucket = (candidate.isPrivate == activeBucketIsPrivate && candidate.profileID == activeBucketProfileID)
-            if isHibernationExempt(candidate, isInactiveProfile: !sameBucket) {
-                continue
-            }
-            candidate.hibernateWebView()
-            currentLiveCount -= 1
         }
+
+        // Pass 3: Under OS memory pressure only, reclaim oldest inactive pinned tabs if pinned + active tabs
+        // alone still exceed `aggressiveMemoryWarningCap` (preserving `isPinned = true` & `interactionState`).
+        if aggressive && currentLiveCount > globalCap {
+            for candidateID in orderedCandidates {
+                guard currentLiveCount > globalCap else { break }
+                guard let candidate = tabByID[candidateID],
+                      candidate.hasLiveWebView,
+                      !isHardProtected(candidate) else {
+                    continue
+                }
+                candidate.hibernateWebView()
+                currentLiveCount -= 1
+                if !candidate.isPrivate, candidate.activePDF == nil, let pid = candidate.profileID {
+                    hibernatedProfileIDs.insert(pid)
+                }
+            }
+        }
+
+        for pid in hibernatedProfileIDs {
+            persistOpenTabsSnapshot(forProfileID: pid)
+        }
+    }
+
+    /// Hibernates inactive, unpinned, non-exempt live tabs that have sat untouched in the background
+    /// longer than `effectiveTabBudget.idleHibernationInterval`.
+    @discardableResult
+    public func hibernateIdleTabs(now: Date? = nil) -> Int {
+        guard let idleLimit = effectiveTabBudget.idleHibernationInterval, idleLimit > 0 else {
+            return 0
+        }
+        let referenceNow = now ?? nowProvider()
+        pruneExpiredOpenerProtections(at: referenceNow)
+        let protectedOpeners = activeProtectedOpenerIDs(at: referenceNow)
+        var hibernatedCount = 0
+        var dirtyProfiles: Set<String> = []
+
+        for tab in tabs where tab.id != activeTabID && tab.hasLiveWebView {
+            guard !tab.isPinned,
+                  !protectedOpeners.contains(tab.id),
+                  hasActiveDownloadForTab?(tab.id) != true,
+                  !tab.isExemptFromHibernation,
+                  let deactivatedAt = tab.lastDeactivatedAt,
+                  referenceNow.timeIntervalSince(deactivatedAt) >= idleLimit else {
+                continue
+            }
+            tab.hibernateWebView()
+            hibernatedCount += 1
+            if !tab.isPrivate, tab.activePDF == nil, let pid = tab.profileID {
+                dirtyProfiles.insert(pid)
+            }
+        }
+
+        for pid in dirtyProfiles {
+            persistOpenTabsSnapshot(forProfileID: pid)
+        }
+        return hibernatedCount
+    }
+
+    /// Explicitly puts a single inactive live tab to sleep (capturing `interactionState` and freeing its `WKWebView`).
+    @discardableResult
+    public func hibernateTab(id: UUID) -> Bool {
+        guard id != activeTabID,
+              let tab = tabs.first(where: { $0.id == id }),
+              tab.canBePutToSleep,
+              hasActiveDownloadForTab?(tab.id) != true else {
+            return false
+        }
+        tab.hibernateWebView()
+        tab.lastDeactivatedAt = nowProvider()
+        if !tab.isPrivate, let pid = tab.profileID {
+            persistOpenTabsSnapshot(forProfileID: pid)
+        }
+        return true
+    }
+
+    /// Wakes a sleeping (`hibernated` or `deferred`) tab either in the foreground (`activate == true`)
+    /// or silently in the background (`activate == false`, muted until selected).
+    @discardableResult
+    public func wakeTab(id: UUID, activate: Bool = false) -> Bool {
+        guard let tab = tabs.first(where: { $0.id == id }) else { return false }
+        if activate {
+            switchToTab(id: id)
+            return true
+        }
+        guard tab.lifecycleState.isSleeping else { return false }
+        let targetUA = tab.profileID.flatMap { profile(for: $0)?.userAgentProfile } ?? userAgentProfile
+        tab.wasLoadedInBackgroundWithoutActivation = true
+        tab.lastDeactivatedAt = nowProvider()
+        tab.hydrateDeferredURLIfNeeded()
+        tab.setMediaPlaybackSuspended(true)
+        tab.syncDeferredSettingsIfNeeded(
+            userAgentProfile: targetUA,
+            autoWebPageDarkMode: autoWebPageDarkMode
+        )
+        insertBackgroundTabInLRU(id)
+        enforceLiveWebViewBudget(aggressive: false)
+        return true
+    }
+
+    /// Manually puts all eligible inactive live tabs to sleep (skipping active tab, PDF tabs, pinned tabs by default,
+    /// active downloads, and active audible/capture sessions).
+    @discardableResult
+    public func hibernateAllInactiveTabs(profileID: String? = nil, includePinned: Bool = false) -> Int {
+        let now = nowProvider()
+        var hibernatedCount = 0
+        var dirtyProfiles: Set<String> = []
+
+        for tab in tabs where tab.id != activeTabID && tab.canBePutToSleep {
+            if let profileID, (tab.isPrivate || tab.profileID != profileID) {
+                continue
+            }
+            if !includePinned && tab.isPinned {
+                continue
+            }
+            if hasActiveDownloadForTab?(tab.id) == true {
+                continue
+            }
+            if !tab.isPinned && tab.isExemptFromHibernation {
+                continue
+            }
+            tab.hibernateWebView()
+            tab.lastDeactivatedAt = now
+            hibernatedCount += 1
+            if !tab.isPrivate, let pid = tab.profileID {
+                dirtyProfiles.insert(pid)
+            }
+        }
+
+        for pid in dirtyProfiles {
+            persistOpenTabsSnapshot(forProfileID: pid)
+        }
+        return hibernatedCount
+    }
+
+    /// Pins or unpins a tab, automatically maintaining the strict pinned-before-unpinned order within its scope.
+    @discardableResult
+    public func setTabPinned(id: UUID, pinned: Bool) -> Bool {
+        guard let currentIdx = tabs.firstIndex(where: { $0.id == id }) else { return false }
+        let tab = tabs[currentIdx]
+        guard tab.isPinned != pinned else { return false }
+
+        let removed = tabs.remove(at: currentIdx)
+        removed.isPinned = pinned
+
+        let sameScopePinnedIndices = tabs.indices.filter {
+            tabs[$0].isPrivate == removed.isPrivate
+                && tabs[$0].profileID == removed.profileID
+                && tabs[$0].isPinned
+        }
+        let sameScopeIndices = tabs.indices.filter {
+            tabs[$0].isPrivate == removed.isPrivate
+                && tabs[$0].profileID == removed.profileID
+        }
+
+        let targetIdx: Int
+        if let lastPinned = sameScopePinnedIndices.last {
+            targetIdx = lastPinned + 1
+        } else if let firstInScope = sameScopeIndices.first {
+            targetIdx = firstInScope
+        } else {
+            targetIdx = tabs.count
+        }
+        tabs.insert(removed, at: targetIdx)
+
+        if !pinned {
+            enforceLiveWebViewBudget(aggressive: false)
+        }
+        if !removed.isPrivate, let pid = removed.profileID {
+            persistOpenTabsSnapshot(forProfileID: pid)
+        }
+        return true
     }
 
     /// Captures a preview snapshot lazily for the currently active tab right before presenting the Tab Switcher.
     public func prepareTabSwitcherPreviews() {
-        activeSession.capturePreviewSnapshot()
+        captureDepartingPreviewSnapshot(activeSession)
+    }
+
+    /// Most-recently-activated tabs allowed to keep a `previewSnapshot` bitmap (~1.6 MB each at 3x).
+    private static let maxRetainedPreviewSnapshots = 12
+
+    /// Captures the departing tab's switcher thumbnail, then releases thumbnails of the least recently
+    /// activated tabs beyond `maxRetainedPreviewSnapshots` so IOSurface-backed RAM stays bounded.
+    private func captureDepartingPreviewSnapshot(_ departing: CleanroomWebKitSession) {
+        departing.capturePreviewSnapshot()
+        enforcePreviewSnapshotCap(retaining: departing.id)
+    }
+
+    private func enforcePreviewSnapshotCap(retaining retainedID: UUID) {
+        let pinnedIDs: Set<UUID> = [retainedID, activeTabID]
+        // `capturePreviewSnapshot()` completes asynchronously, so pinned tabs count even before it lands.
+        let holders = tabs.filter { $0.previewSnapshot != nil || pinnedIDs.contains($0.id) }
+        guard holders.count > Self.maxRetainedPreviewSnapshots else { return }
+        var recency: [UUID: Int] = [:]
+        for (idx, id) in tabActivationLRU.enumerated() {
+            recency[id] = idx
+        }
+        let ranked = holders.sorted { lhs, rhs in
+            let lhsPinned = pinnedIDs.contains(lhs.id)
+            let rhsPinned = pinnedIDs.contains(rhs.id)
+            if lhsPinned != rhsPinned { return lhsPinned }
+            return (recency[lhs.id] ?? -1) > (recency[rhs.id] ?? -1)
+        }
+        for tab in ranked.dropFirst(Self.maxRetainedPreviewSnapshots) where tab.previewSnapshot != nil {
+            tab.purgePreviewSnapshotForMemoryRelief()
+        }
     }
 
     // MARK: - Multi-Tab Lifecycle, Recently Closed Tabs & Session Persistence
@@ -1644,8 +2269,10 @@ public final class CleanroomBrowserStore {
         let targetProfileID: String? = isPrivate ? nil : (profileID ?? activeProfileID)
         let session = makeSession(id: UUID(), isPrivate: isPrivate, profileID: targetProfileID)
         tabs.append(session)
+        let now = nowProvider()
         if activate {
-            departing.capturePreviewSnapshot()
+            captureDepartingPreviewSnapshot(departing)
+            departing.lastDeactivatedAt = now
             suspendDepartingTabIfNotPlaying(departing)
             if !departing.isPrivate, let departingPID = departing.profileID {
                 lastActiveTabIDByProfile[departingPID] = departing.id
@@ -1657,18 +2284,43 @@ public final class CleanroomBrowserStore {
             if let targetProfileID {
                 lastActiveTabIDByProfile[targetProfileID] = session.id
             }
+            session.lastDeactivatedAt = nil
+            session.wasLoadedInBackgroundWithoutActivation = false
             touchTabLRU(session.id)
             session.setMediaPlaybackSuspended(false)
         } else {
-            tabActivationLRU.insert(session.id, at: 0)
+            session.lastDeactivatedAt = now
         }
-        if let urlString, !urlString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        let trimmedURL = urlString?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmedURL.isEmpty {
             if activate {
-                session.load(urlString: urlString)
+                session.load(urlString: trimmedURL)
             } else {
-                // Keep background-opened tabs dormant with zero WKWebView / network / autoplay heat until tapped.
-                session.stageDeferredRestore(urlString: urlString, title: "")
+                let budget = effectiveTabBudget
+                let sameBucket = (session.isPrivate == departing.isPrivate && session.profileID == departing.profileID)
+                let inactiveBucketCount = tabs.reduce(0) { acc, tab in
+                    let tabSameBucket = (tab.isPrivate == departing.isPrivate && tab.profileID == departing.profileID)
+                    return acc + ((!tabSameBucket && tab.hasLiveWebView) ? 1 : 0)
+                }
+                let hasRoomForPreload = budget.preloadBackgroundTabs
+                    && liveWebViewCount < budget.maxLiveWebViews
+                    && (sameBucket || inactiveBucketCount < budget.maxInactiveProfileLiveWebViews)
+
+                if hasRoomForPreload {
+                    // On desktop / Balanced+Performance modes with room in budget, preload background tabs
+                    // silently (media suspended) so switching to queued links is instantaneous.
+                    session.wasLoadedInBackgroundWithoutActivation = true
+                    session.load(urlString: trimmedURL)
+                    session.setMediaPlaybackSuspended(true)
+                    insertBackgroundTabInLRU(session.id)
+                } else {
+                    // Over budget or Saver / mobile default: keep dormant with zero WKWebView / network heat until tapped.
+                    session.stageDeferredRestore(urlString: trimmedURL, title: "")
+                    tabActivationLRU.insert(session.id, at: 0)
+                }
             }
+        } else if !activate {
+            tabActivationLRU.insert(session.id, at: 0)
         }
         enforceLiveWebViewBudget(aggressive: false)
         if let targetProfileID {
@@ -1692,14 +2344,18 @@ public final class CleanroomBrowserStore {
         let child = makeSession(id: UUID(), isPrivate: isPrivate, profileID: resolvedProfileID)
         let childWebView = child.attachChildWebView(using: configuration, initialURL: initialURL)
 
-        if let parentIdx = tabs.firstIndex(where: { $0.id == resolvedOpener.id }) {
-            tabs.insert(child, at: parentIdx + 1)
-        } else {
-            tabs.append(child)
-        }
+        let insertIdx = insertionIndexForUnpinnedTab(
+            after: resolvedOpener.id,
+            isPrivate: isPrivate,
+            profileID: resolvedProfileID
+        )
+        tabs.insert(child, at: insertIdx)
+        let now = nowProvider()
         parentTabIDByChildID[child.id] = resolvedOpener.id
+        openerProtectionDeadlinesByChildID[child.id] = now.addingTimeInterval(effectiveTabBudget.maxProtectedOpenerAge)
 
-        departing.capturePreviewSnapshot()
+        captureDepartingPreviewSnapshot(departing)
+        departing.lastDeactivatedAt = now
         suspendDepartingTabIfNotPlaying(departing)
         if !isPrivate, let resolvedProfileID, resolvedProfileID != activeProfileID {
             applyActiveProfileMetadata(id: resolvedProfileID)
@@ -1708,6 +2364,8 @@ public final class CleanroomBrowserStore {
         if let resolvedProfileID {
             lastActiveTabIDByProfile[resolvedProfileID] = child.id
         }
+        child.lastDeactivatedAt = nil
+        child.wasLoadedInBackgroundWithoutActivation = false
         touchTabLRU(child.id)
         child.setMediaPlaybackSuspended(false)
 
@@ -1722,7 +2380,8 @@ public final class CleanroomBrowserStore {
         guard let target = tabs.first(where: { $0.id == id }) else { return }
         if activeTabID != id {
             let departing = activeSession
-            departing.capturePreviewSnapshot()
+            captureDepartingPreviewSnapshot(departing)
+            departing.lastDeactivatedAt = nowProvider()
             suspendDepartingTabIfNotPlaying(departing)
             if !departing.isPrivate, let departingPID = departing.profileID {
                 lastActiveTabIDByProfile[departingPID] = departing.id
@@ -1735,6 +2394,8 @@ public final class CleanroomBrowserStore {
             lastActiveTabIDByProfile[targetPID] = target.id
         }
         activeTabID = id
+        target.lastDeactivatedAt = nil
+        target.wasLoadedInBackgroundWithoutActivation = false
         touchTabLRU(id)
         target.setMediaPlaybackSuspended(false)
         target.hydrateDeferredURLIfNeeded()
@@ -1824,9 +2485,15 @@ public final class CleanroomBrowserStore {
         let source = tabs[idx]
         let departing = activeSession
         let copy = makeSession(id: UUID(), isPrivate: source.isPrivate, profileID: source.profileID)
-        tabs.insert(copy, at: idx + 1)
+        let insertIdx = insertionIndexForUnpinnedTab(
+            after: source.id,
+            isPrivate: source.isPrivate,
+            profileID: source.profileID
+        )
+        tabs.insert(copy, at: insertIdx)
 
-        departing.capturePreviewSnapshot()
+        captureDepartingPreviewSnapshot(departing)
+        departing.lastDeactivatedAt = nowProvider()
         suspendDepartingTabIfNotPlaying(departing)
         if !source.isPrivate, let srcPID = source.profileID {
             if srcPID != activeProfileID {
@@ -1835,6 +2502,8 @@ public final class CleanroomBrowserStore {
             lastActiveTabIDByProfile[srcPID] = copy.id
         }
         activeTabID = copy.id
+        copy.lastDeactivatedAt = nil
+        copy.wasLoadedInBackgroundWithoutActivation = false
         touchTabLRU(copy.id)
         copy.setMediaPlaybackSuspended(false)
 
@@ -1848,22 +2517,61 @@ public final class CleanroomBrowserStore {
         }
     }
 
-    public func closeOtherTabs(keeping id: UUID) {
+    /// Reorders `id` to occupy the slot of `targetID` within the same scope and pin partition
+    /// (pinned tabs reorder among pinned tabs; unpinned tabs reorder among unpinned tabs),
+    /// persisting the updated sort order to SQLite for standard tabs.
+    @discardableResult
+    public func moveTab(id: UUID, toSlotOf targetID: UUID) -> Bool {
+        guard id != targetID,
+              let sourceIdx = tabs.firstIndex(where: { $0.id == id }),
+              let targetIdx = tabs.firstIndex(where: { $0.id == targetID }) else {
+            return false
+        }
+        let source = tabs[sourceIdx]
+        let target = tabs[targetIdx]
+        guard source.isPrivate == target.isPrivate,
+              source.profileID == target.profileID,
+              source.isPinned == target.isPinned else {
+            return false
+        }
+        let moved = tabs.remove(at: sourceIdx)
+        tabs.insert(moved, at: targetIdx)
+        if !moved.isPrivate, let srcPID = moved.profileID {
+            persistOpenTabsSnapshot(forProfileID: srcPID)
+        }
+        return true
+    }
+
+    public func closeOtherTabs(keeping id: UUID, includePinned: Bool = false) {
         guard let keeper = tabs.first(where: { $0.id == id }) else { return }
         let scopeIsPrivate = keeper.isPrivate
         let scopeProfileID = keeper.profileID
-        let victims = tabs.filter { $0.isPrivate == scopeIsPrivate && $0.profileID == scopeProfileID && $0.id != id }
+        let victims = tabs.filter {
+            $0.isPrivate == scopeIsPrivate
+                && $0.profileID == scopeProfileID
+                && $0.id != id
+                && (includePinned || !$0.isPinned)
+        }
         guard !victims.isEmpty else { return }
 
+        let victimIDs = Set(victims.map(\.id))
         for tab in victims {
             recordRecentlyClosedIfStandard(tab)
             tab.teardown()
             tabActivationLRU.removeAll { $0 == tab.id }
             parentTabIDByChildID.removeValue(forKey: tab.id)
+            openerProtectionDeadlinesByChildID.removeValue(forKey: tab.id)
         }
-        let victimIDs = Set(victims.map(\.id))
         parentTabIDByChildID = parentTabIDByChildID.filter { !victimIDs.contains($0.value) }
-        tabs.removeAll { $0.isPrivate == scopeIsPrivate && $0.profileID == scopeProfileID && $0.id != id }
+        openerProtectionDeadlinesByChildID = openerProtectionDeadlinesByChildID.filter { parentTabIDByChildID[$0.key] != nil }
+        tabs.removeAll { victimIDs.contains($0.id) }
+
+        if !keeper.isPrivate,
+           let pid = keeper.profileID,
+           let remembered = lastActiveTabIDByProfile[pid],
+           victimIDs.contains(remembered) {
+            lastActiveTabIDByProfile[pid] = keeper.id
+        }
 
         if !tabs.contains(where: { $0.id == activeTabID }) {
             if !keeper.isPrivate, let pid = keeper.profileID, pid != activeProfileID {
@@ -1873,6 +2581,8 @@ public final class CleanroomBrowserStore {
             if let pid = keeper.profileID {
                 lastActiveTabIDByProfile[pid] = keeper.id
             }
+            keeper.lastDeactivatedAt = nil
+            keeper.wasLoadedInBackgroundWithoutActivation = false
             touchTabLRU(keeper.id)
             keeper.setMediaPlaybackSuspended(false)
             keeper.hydrateDeferredURLIfNeeded()
@@ -1888,15 +2598,15 @@ public final class CleanroomBrowserStore {
 
     private func suspendDepartingTabIfNotPlaying(_ departing: CleanroomWebKitSession) {
         guard departing.hasLiveWebView else { return }
-        if departing.isExemptFromHibernation {
-            return
-        }
         Task { @MainActor [weak self, weak departing] in
             guard let departing else { return }
-            let playbackState = await departing.refreshMediaPlaybackState()
+            _ = await departing.refreshMediaPlaybackState()
             guard let self, self.activeTabID != departing.id else { return }
-            if playbackState != .playing && !departing.isExemptFromHibernation {
+            if !departing.lastKnownHasAudibleMedia {
                 departing.setMediaPlaybackSuspended(true)
+                // Re-run full budget enforcement (covering both inactive-profile Pass 1 and global Pass 2)
+                // once fresh audible status settles so muted autoplay tabs never slip past reclamation.
+                self.enforceLiveWebViewBudget(aggressive: false)
             }
         }
     }
@@ -1911,8 +2621,10 @@ public final class CleanroomBrowserStore {
             tab.teardown()
             tabActivationLRU.removeAll { $0 == tab.id }
             parentTabIDByChildID.removeValue(forKey: tab.id)
+            openerProtectionDeadlinesByChildID.removeValue(forKey: tab.id)
         }
         parentTabIDByChildID = parentTabIDByChildID.filter { !victimIDs.contains($0.value) }
+        openerProtectionDeadlinesByChildID = openerProtectionDeadlinesByChildID.filter { parentTabIDByChildID[$0.key] != nil }
         tabs.removeAll { $0.isPrivate == isPrivate && $0.profileID == targetProfileID }
 
         if isPrivate {
@@ -1929,7 +2641,10 @@ public final class CleanroomBrowserStore {
             }
             activeTabID = nextActive.id
             lastActiveTabIDByProfile[fallbackProfileID] = nextActive.id
+            nextActive.lastDeactivatedAt = nil
+            nextActive.wasLoadedInBackgroundWithoutActivation = false
             touchTabLRU(nextActive.id)
+            nextActive.setMediaPlaybackSuspended(false)
             nextActive.hydrateDeferredURLIfNeeded()
             nextActive.syncDeferredSettingsIfNeeded(
                 userAgentProfile: userAgentProfile,
@@ -1947,12 +2662,15 @@ public final class CleanroomBrowserStore {
         let wasPrivate = removing.isPrivate
         let removedProfileID = removing.profileID
         let preferredParentID = parentTabIDByChildID.removeValue(forKey: id)
+        openerProtectionDeadlinesByChildID.removeValue(forKey: id)
         parentTabIDByChildID = parentTabIDByChildID.filter { $0.value != id }
+        openerProtectionDeadlinesByChildID = openerProtectionDeadlinesByChildID.filter { parentTabIDByChildID[$0.key] != nil }
 
         recordRecentlyClosedIfStandard(removing)
         removing.teardown()
         tabs.remove(at: idx)
         tabActivationLRU.removeAll { $0 == id }
+        lastFlushedLiveTabSignatures.removeValue(forKey: id)
 
         if wasPrivate {
             discardSharedPrivateWebsiteDataStoreIfNoPrivateTabsRemain()
@@ -1966,12 +2684,14 @@ public final class CleanroomBrowserStore {
             tabs.append(fresh)
             activeTabID = fresh.id
             lastActiveTabIDByProfile[removedProfileID] = fresh.id
+            fresh.lastDeactivatedAt = nil
             touchTabLRU(fresh.id)
         } else if tabs.isEmpty {
             let fresh = makeSession(id: UUID(), isPrivate: false, profileID: activeProfileID)
             tabs = [fresh]
             activeTabID = fresh.id
             lastActiveTabIDByProfile[activeProfileID] = fresh.id
+            fresh.lastDeactivatedAt = nil
             touchTabLRU(fresh.id)
         } else if activeTabID == id {
             let nextActive: CleanroomWebKitSession
@@ -1990,6 +2710,8 @@ public final class CleanroomBrowserStore {
                 lastActiveTabIDByProfile[nextPID] = nextActive.id
             }
             activeTabID = nextActive.id
+            nextActive.lastDeactivatedAt = nil
+            nextActive.wasLoadedInBackgroundWithoutActivation = false
             touchTabLRU(nextActive.id)
             nextActive.setMediaPlaybackSuspended(false)
             nextActive.hydrateDeferredURLIfNeeded()
@@ -2037,14 +2759,28 @@ public final class CleanroomBrowserStore {
         recentlyClosedTabsByProfile[targetPID] = []
     }
 
-    private func persistOpenTabsSnapshot(forProfileID profileID: String? = nil) {
-        let targetProfileID = profileID ?? activeProfileID
-        let currentActiveForProfile = (activeSession.profileID == targetProfileID)
+    private func buildOpenTabsSnapshot(
+        forProfileID profileID: String,
+        captureLiveInteractionState: Bool
+    ) -> [PersistedOpenTab] {
+        buildOpenTabsSnapshotResult(
+            forProfileID: profileID,
+            captureLiveInteractionState: captureLiveInteractionState
+        ).records
+    }
+
+    private func buildOpenTabsSnapshotResult(
+        forProfileID profileID: String,
+        captureLiveInteractionState: Bool
+    ) -> (records: [PersistedOpenTab], didCaptureDirtyLiveState: Bool) {
+        let currentActiveForProfile = (activeSession.profileID == profileID)
             ? activeTabID
-            : lastActiveTabIDByProfile[targetProfileID]
+            : lastActiveTabIDByProfile[profileID]
         let vaultRoot = LiveContainerEnvironment.downloadsDirectory.standardizedFileURL.path
+        let maxStateBytes = effectiveTabBudget.maxPersistedInteractionStateBytes
+        var didCaptureDirtyLiveState = false
         let records: [PersistedOpenTab] = tabs
-            .filter { !$0.isPrivate && $0.profileID == targetProfileID }
+            .filter { !$0.isPrivate && $0.profileID == profileID }
             .enumerated()
             .map { idx, tab in
                 let rawURL = tab.currentURLString
@@ -2057,28 +2793,74 @@ public final class CleanroomBrowserStore {
                 } else {
                     persistedURL = rawURL
                 }
+                let persistedTitle = persistedURL.isEmpty ? "" : tab.pageTitle
+                let currentSignature = LiveTabStateSignature(
+                    urlString: persistedURL,
+                    pageTitle: persistedTitle,
+                    canGoBack: tab.canGoBack,
+                    canGoForward: tab.canGoForward,
+                    isHibernated: tab.isHibernated
+                )
+                let canReuseFlushedLiveBlob = captureLiveInteractionState
+                    && tab.hasLiveWebView
+                    && !tab.hasPendingLazyInteractionState
+                    && !persistedURL.isEmpty
+                    && lastFlushedLiveTabSignatures[tab.id] == currentSignature
+                let stateData: Data?
+                if persistedURL.isEmpty || canReuseFlushedLiveBlob {
+                    if persistedURL.isEmpty {
+                        lastFlushedLiveTabSignatures.removeValue(forKey: tab.id)
+                    }
+                    stateData = nil
+                } else {
+                    let captured = tab.persistedInteractionStateData(
+                        maxBytes: maxStateBytes,
+                        captureLive: captureLiveInteractionState
+                    )
+                    if captureLiveInteractionState && tab.hasLiveWebView && captured != nil {
+                        lastFlushedLiveTabSignatures[tab.id] = currentSignature
+                        didCaptureDirtyLiveState = true
+                    }
+                    stateData = captured
+                }
                 return PersistedOpenTab(
                     id: tab.id,
-                    profileID: targetProfileID,
+                    profileID: profileID,
                     urlString: persistedURL,
-                    title: persistedURL.isEmpty ? "" : tab.pageTitle,
+                    title: persistedTitle,
                     sortOrder: Double(idx + 1) * 100.0,
-                    isActive: tab.id == currentActiveForProfile
+                    isActive: tab.id == currentActiveForProfile,
+                    isPinned: tab.isPinned,
+                    interactionStateData: stateData,
+                    // Routine metadata saves, dormant lazy-SQLite tabs, and unchanged already-flushed live
+                    // tabs carry the on-disk BLOB forward inside SQLite without rewriting 512 KB.
+                    preserveExistingInteractionState: (
+                        !captureLiveInteractionState
+                        || tab.hasPendingLazyInteractionState
+                        || canReuseFlushedLiveBlob
+                    ) && !persistedURL.isEmpty
                 )
             }
+        return (records, didCaptureDirtyLiveState)
+    }
+
+    private func persistOpenTabsSnapshot(forProfileID profileID: String? = nil) {
+        guard isHydrated else { return }
+        let targetProfileID = profileID ?? activeProfileID
+        let records = buildOpenTabsSnapshot(forProfileID: targetProfileID, captureLiveInteractionState: false)
         let db = sqliteStore
         pendingOpenTabsSnapshotsByProfile[targetProfileID] = records
         pendingTabsPersistTasksByProfile[targetProfileID]?.cancel()
         pendingTabsPersistTasksByProfile[targetProfileID] = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(120))
-            guard !Task.isCancelled else { return }
-            self?.pendingOpenTabsSnapshotsByProfile.removeValue(forKey: targetProfileID)
-            self?.pendingTabsPersistTasksByProfile.removeValue(forKey: targetProfileID)
-            let version = await Task.detached(priority: .utility) {
+            guard !Task.isCancelled, let self else { return }
+            self.pendingOpenTabsSnapshotsByProfile.removeValue(forKey: targetProfileID)
+            self.pendingTabsPersistTasksByProfile.removeValue(forKey: targetProfileID)
+            let version = await self.runSerializedOpenTabsWrite {
                 db.saveOpenTabs(records, forProfileID: targetProfileID)
                 return db.dataVersion()
-            }.value
-            self?.lastObservedDataVersion = version
+            }
+            self.lastObservedDataVersion = version
         }
     }
 
@@ -2222,18 +3004,27 @@ public final class CleanroomBrowserStore {
     }
 
     public func effectiveShieldEnabled(forHost rawHost: String?, profileID: String? = nil, isPrivate: Bool = false) -> Bool {
+        effectiveShieldTier(forHost: rawHost, profileID: profileID, isPrivate: isPrivate).isEnabled
+    }
+
+    public func effectiveShieldTier(
+        forHost rawHost: String?,
+        profileID: String? = nil,
+        isPrivate: Bool = false
+    ) -> SiteShieldTier {
         let targetPID = profileID ?? activeProfileID
         if let rawHost, let rule = siteRule(forHost: rawHost, profileID: targetPID, isPrivate: isPrivate) {
-            if rule.shieldMode == 1 { return true }
-            if rule.shieldMode == -1 { return false }
+            if rule.shieldMode == SiteShieldTier.aggressive.rawValue { return .aggressive }
+            if rule.shieldMode >= SiteShieldTier.standard.rawValue { return .standard }
+            if rule.shieldMode == SiteShieldTier.off.rawValue { return .off }
         }
         if !isPrivate && targetPID == BrowserProfile.defaultID {
             return CleanroomContentBlocker.shared.effectiveShieldEnabled(
                 globalEnabled: isShieldEnabled,
                 forHost: rawHost
-            )
+            ) ? .standard : .off
         }
-        return isShieldEnabled
+        return isShieldEnabled ? .standard : .off
     }
 
     public func effectiveAutoDark(forHost rawHost: String?, profileID: String? = nil, isPrivate: Bool = false) -> Bool {
@@ -2320,6 +3111,18 @@ public final class CleanroomBrowserStore {
         bookmarksByFolderIndex = grouped
     }
 
+    private func rebuildBookmarkURLIndex() {
+        var byURL: [String: BrowserBookmark] = [:]
+        byURL.reserveCapacity(bookmarks.count)
+        for bm in bookmarks {
+            let key = Self.normalizeURLKey(bm.urlString)
+            if byURL[key] == nil {
+                byURL[key] = bm
+            }
+        }
+        bookmarksByNormalizedURL = byURL
+    }
+
     public func bookmarks(inFolder folderID: String?) -> [BrowserBookmark] {
         bookmarksByFolderIndex[folderID] ?? []
     }
@@ -2364,8 +3167,7 @@ public final class CleanroomBrowserStore {
 
     public func existingBookmark(for urlString: String) -> BrowserBookmark? {
         guard !urlString.isEmpty else { return nil }
-        let normalized = Self.normalizeURLKey(urlString)
-        return bookmarks.first { Self.normalizeURLKey($0.urlString) == normalized }
+        return bookmarksByNormalizedURL[Self.normalizeURLKey(urlString)]
     }
 
     public func isBookmarked(urlString: String) -> Bool {
@@ -3221,8 +4023,25 @@ public final class CleanroomBrowserStore {
 
     public func clearHistory(profileID: String? = nil) {
         let pid = profileID ?? activeProfileID
-        sqliteStore.clearAll(profileID: pid)
-        sqliteStore.reclaimStorage(fullVacuum: true)
+        // Cancel any queued debounced tab save before scrubbing so pre-clear `interactionStateData`
+        // cannot be written back to SQLite after `clearAll` completes.
+        pendingTabsPersistTasksByProfile.removeValue(forKey: pid)?.cancel()
+        pendingOpenTabsSnapshotsByProfile.removeValue(forKey: pid)
+        let activeID = activeTabID
+        for tab in tabs where !tab.isPrivate && tab.profileID == pid {
+            lastFlushedLiveTabSignatures.removeValue(forKey: tab.id)
+            tab.scrubHistoryAndRebuildIfLoaded(isActiveTab: tab.id == activeID)
+        }
+        let db = sqliteStore
+        // Row deletion + `interaction_state` scrub stay synchronous (ordered behind queued tab writes) so
+        // history UI and persisted tabs are clean the moment this returns. The full `VACUUM` rewrite of
+        // `browser.sqlite3` runs next on the same serial writer queue, off `@MainActor`.
+        openTabsWriteQueue.sync {
+            db.clearAll(profileID: pid)
+        }
+        openTabsWriteQueue.async {
+            db.reclaimStorage(fullVacuum: true)
+        }
         if pid == activeProfileID {
             totalHistoryCount = 0
         }
@@ -3305,13 +4124,20 @@ public final class CleanroomBrowserStore {
 
         // 1. History Scope (SQLite delete + physical VACUUM + WAL truncate)
         if options.includeHistory {
+            pendingTabsPersistTasksByProfile.removeValue(forKey: targetProfileID)?.cancel()
+            pendingOpenTabsSnapshotsByProfile.removeValue(forKey: targetProfileID)
+            let activeID = activeTabID
+            for tab in tabs where !tab.isPrivate && tab.profileID == targetProfileID {
+                tab.scrubHistoryAndRebuildIfLoaded(isActiveTab: tab.id == activeID)
+            }
             let db = sqliteStore
-            let (removedCount, remainingCount, updatedVersion) = await Task.detached(priority: .userInitiated) {
+            let (removedCount, remainingCount, updatedVersion) = await runSerializedOpenTabsWrite {
                 let matching = db.countEntries(since: cutoff, until: endCutoff, profileID: targetProfileID)
                 db.clearEntries(since: cutoff, until: endCutoff, profileID: targetProfileID)
+                db.clearOpenTabInteractionStates(profileID: targetProfileID)
                 db.reclaimStorage(fullVacuum: true)
                 return (matching, db.totalCount(profileID: targetProfileID), db.dataVersion())
-            }.value
+            }
             historyEntriesRemoved = removedCount
             if targetProfileID == activeProfileID {
                 totalHistoryCount = remainingCount
@@ -3386,9 +4212,20 @@ public final class CleanroomBrowserStore {
                     }
                 }
 
-                // Clear live in-memory Web Storage (`sessionStorage` + `localStorage`) ONLY on this profile's tabs.
+                // Clear live in-memory Web Storage (`sessionStorage` + `localStorage`) and saved navigation state
+                // ONLY on this profile's tabs.
+                pendingTabsPersistTasksByProfile.removeValue(forKey: targetProfileID)?.cancel()
+                pendingOpenTabsSnapshotsByProfile.removeValue(forKey: targetProfileID)
+                let activeIDForSessionScrub = activeTabID
                 for tab in tabs where !tab.isPrivate && tab.profileID == targetProfileID {
                     await tab.clearLiveWebStorageIfLoaded()
+                    if !options.includeHistory {
+                        tab.scrubHistoryAndRebuildIfLoaded(isActiveTab: tab.id == activeIDForSessionScrub)
+                    }
+                }
+                let dbForStateScrub = sqliteStore
+                _ = await runSerializedOpenTabsWrite {
+                    dbForStateScrub.clearOpenTabInteractionStates(profileID: targetProfileID)
                 }
 
                 // Scrub persisted transfer auth headers (`Cookie` / `Authorization`) ONLY for this profile.
@@ -3769,7 +4606,9 @@ public final class CleanroomBrowserStore {
             }
         } else {
             seedProvider = nil
-            uaProvider = nil
+            uaProvider = { [weak self] in
+                self?.userAgentProfile
+            }
             searchProvider = { [weak self] in
                 guard let self else {
                     return (BrowserSearchEngine.persistedCurrent, BrowserSearchEngine.persistedCustomTemplate)
@@ -3823,6 +4662,10 @@ public final class CleanroomBrowserStore {
             guard let self, let id = session?.id else { return }
             self.closeTab(id: id)
         }
+        session.onWebContentProcessTerminated = { [weak self, weak session] in
+            guard let self, let id = session?.id else { return false }
+            return self.activeTabID == id
+        }
         if let owningProfileID {
             session.onRotateProfileFingerprintSeed = { [weak self] in
                 self?.rotateFingerprintSeed(forProfileID: owningProfileID)
@@ -3843,12 +4686,13 @@ public final class CleanroomBrowserStore {
     private func recordHistoryVisit(url: URL, title: String, profileID: String) {
         let store = sqliteStore
         Task.detached(priority: .utility) { [weak self] in
-            store.recordVisit(url: url, title: title, visitedAt: Date(), profileID: profileID)
-            let updatedTotal = store.totalCount(profileID: profileID)
+            let inserted = store.recordVisit(url: url, title: title, visitedAt: Date(), profileID: profileID)
+            // Same-day repeat visits only bump `visited_at_ms`; the row count is unchanged, so skip `COUNT(*)`.
+            let updatedTotal: Int? = inserted ? store.totalCount(profileID: profileID) : nil
             let updatedVersion = store.dataVersion()
             await MainActor.run {
                 guard let self else { return }
-                if self.activeProfileID == profileID {
+                if let updatedTotal, self.activeProfileID == profileID {
                     self.totalHistoryCount = updatedTotal
                 }
                 self.lastObservedDataVersion = updatedVersion

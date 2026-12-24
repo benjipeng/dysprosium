@@ -134,7 +134,7 @@ final class BrowserProfileTests: XCTestCase {
 
             // Open with BrowserSQLiteStore -> executes atomic v3 -> v4 migration
             let store = BrowserSQLiteStore(stateDirectory: tempDir)
-            XCTAssertEqual(store.schemaVersion, 4)
+            XCTAssertEqual(store.schemaVersion, BrowserSQLiteStore.currentSchemaVersion)
 
             let profiles = store.loadProfiles()
             XCTAssertEqual(profiles.count, 1)

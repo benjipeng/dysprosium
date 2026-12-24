@@ -459,11 +459,14 @@ final class NativePDFHostController: UIViewController, PDFViewDelegate {
     private var lastCommandSequence: Int = 0
     private var lastHighlightedSelectionCount: Int = 0
     private var didInitialAutoScale: Bool = false
+    private var isTopInsetFlooredByScroll: Bool = false
 
     weak var pdfDoc: PDFTabDocument?
     weak var collapseModel: BrowserChromeCollapseModel? {
         didSet {
-            bindExternalCollapseCallback()
+            if oldValue !== collapseModel {
+                bindExternalCollapseCallback()
+            }
         }
     }
     var allowScrollCollapse: Bool = true {
@@ -548,6 +551,7 @@ final class NativePDFHostController: UIViewController, PDFViewDelegate {
         let currentOffsetY = observedScrollView?.contentOffset.y ?? 0
         let scrollFloorTop = min(desiredTopOverlayHeight, max(0, -currentOffsetY))
         let effectiveTop = max(desiredTop, scrollFloorTop)
+        isTopInsetFlooredByScroll = (scrollFloorTop > desiredTop + 0.5)
         let systemTop = max(0, view.safeAreaInsets.top - additionalSafeAreaInsets.top)
         let neededAdditionalTop = max(0, effectiveTop - systemTop)
         if abs(additionalSafeAreaInsets.top - neededAdditionalTop) > 0.5 {
@@ -587,7 +591,9 @@ final class NativePDFHostController: UIViewController, PDFViewDelegate {
         let appearanceChanged = (lastAppliedAppearance != appearanceMode)
         let layoutChanged = (lastAppliedLayout != layoutConfig)
 
-        pdfView.backgroundColor = appearanceMode.canvasUIColor
+        if isNewDocument || appearanceChanged {
+            pdfView.backgroundColor = appearanceMode.canvasUIColor
+        }
 
         if isNewDocument {
             attachedPDFDocID = pdfDoc.id
@@ -595,6 +601,7 @@ final class NativePDFHostController: UIViewController, PDFViewDelegate {
             lastAppliedLayout = layoutConfig
             lastCommandSequence = pdfDoc.commandSequence
             didInitialAutoScale = false
+            isTopInsetFlooredByScroll = false
             scrollState.reset()
 
             pdfDoc.document.appearanceMode = appearanceMode
@@ -824,7 +831,7 @@ final class NativePDFHostController: UIViewController, PDFViewDelegate {
             viewportHeight: scrollView.bounds.height,
             isUserDriven: isUserDriven
         )
-        if changed || (additionalSafeAreaInsets.top > 0.5 && scrollState.progress > 0.001) {
+        if changed || (scrollState.progress > 0.001 && (scrollView.contentOffset.y < 0 || isTopInsetFlooredByScroll)) {
             syncTopSafeAreaInset()
         }
         if changed {

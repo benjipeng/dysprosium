@@ -123,6 +123,13 @@ public final class DarkReaderEngine: @unchecked Sendable {
     private static let maxStylesheetBytes = 2 * 1024 * 1024 // 2 MiB
     private static let maxRedirectHops = 5
     private static let maxParsedFixCacheCount = 64
+    private static let maxNegativeFetchCacheCount = 256
+    private static let negativeFetchTTL: Duration = .seconds(600)
+
+    private struct NegativeFetchEntry {
+        let status: Int
+        let expiry: ContinuousClock.Instant
+    }
 
     public struct DynamicFix: Sendable {
         public var invert: [String] = []
@@ -479,9 +486,12 @@ public final class DarkReaderEngine: @unchecked Sendable {
     private var parsedFixesCache: [String: DynamicFix] = [:]
     private var parsedFixesOrder: [String] = []
     private var cachedRuntimeJS: String?
+    private var cachedStaticBootstrapJS: String?
 
     private let fetchCoordinator = StylesheetFetchCoordinator()
     private let stylesheetCache = SendableStylesheetCache(countLimit: 64, totalCostLimit: 4 * 1024 * 1024)
+    private let negativeCacheLock = NSLock()
+    private var negativeFetchCache: [String: NegativeFetchEntry] = [:]
     private let validatedHostLock = NSLock()
     private var validatedPublicHosts: [String: ContinuousClock.Instant] = [:]
     private static let validatedHostTTL: Duration = .seconds(60)
@@ -575,22 +585,13 @@ public final class DarkReaderEngine: @unchecked Sendable {
         bypassLock.unlock()
     }
 
-    private static let corsFetchSession: URLSession = {
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        cfg.urlCache = nil
-        cfg.timeoutIntervalForRequest = 8
-        cfg.timeoutIntervalForResource = 12
-        cfg.httpShouldSetCookies = false
-        cfg.httpCookieAcceptPolicy = .never
-        cfg.httpCookieStorage = nil
-        return URLSession(configuration: cfg)
-    }()
-
     /// Releases all in-memory stylesheet caches, parsed fix structures, mmap index references, and `darkreader.min.js`.
     public func purgeMemoryCache() {
         stylesheetCache.removeAllObjects()
-        Self.corsFetchSession.configuration.urlCache?.removeAllCachedResponses()
+
+        negativeCacheLock.lock()
+        negativeFetchCache.removeAll(keepingCapacity: false)
+        negativeCacheLock.unlock()
 
         validatedHostLock.lock()
         validatedPublicHosts.removeAll(keepingCapacity: false)
@@ -605,6 +606,7 @@ public final class DarkReaderEngine: @unchecked Sendable {
         parsedFixesCache.removeAll(keepingCapacity: false)
         parsedFixesOrder.removeAll(keepingCapacity: false)
         cachedRuntimeJS = nil
+        cachedStaticBootstrapJS = nil
         fixesLock.unlock()
     }
 
@@ -722,6 +724,7 @@ public final class DarkReaderEngine: @unchecked Sendable {
         let behaviorLiteral = resolvedBehavior == .on ? "on" : "auto"
         let prePaintBG = activePreset.backgroundHex
         let prePaintCS = activePreset.isDarkScheme ? "color-scheme:dark!important;" : ""
+        let prePaintIsDarkScheme = activePreset.isDarkScheme ? "true" : "false"
 
         return """
         (function() {
@@ -736,6 +739,10 @@ public final class DarkReaderEngine: @unchecked Sendable {
             let activationRequested = false;
 
             const PRE_STYLE_ID = '__dy_pre_dark';
+            let preGuardEl = null;
+
+            \(Self.nativeDarkHeuristicJS)
+
             function shouldStyleDocument() {
                 if (!userEnabled || darkBehavior === 'off') return false;
                 if (darkBehavior === 'on') return true;
@@ -743,18 +750,21 @@ public final class DarkReaderEngine: @unchecked Sendable {
             }
             function installPrePaintGuard() {
                 if (!shouldStyleDocument()) return;
+                if (\(prePaintIsDarkScheme) && hasCheapDarkMarker()) return;
                 try {
-                    if (document.getElementById(PRE_STYLE_ID)) return;
+                    if (preGuardEl || document.getElementById(PRE_STYLE_ID)) return;
                     const st = document.createElement('style');
                     st.id = PRE_STYLE_ID;
                     st.textContent = 'html{background-color:\(prePaintBG)!important;\(prePaintCS)}';
                     (document.head || document.documentElement).appendChild(st);
+                    preGuardEl = st;
                     setTimeout(removePrePaintGuard, 600);
                 } catch (_) {}
             }
             function removePrePaintGuard() {
                 try {
-                    const st = document.getElementById(PRE_STYLE_ID);
+                    const st = preGuardEl || document.getElementById(PRE_STYLE_ID);
+                    preGuardEl = null;
                     if (st && st.parentNode) st.parentNode.removeChild(st);
                 } catch (_) {}
             }
@@ -772,8 +782,6 @@ public final class DarkReaderEngine: @unchecked Sendable {
                 lastPostedState = active;
                 postMsg({ kind: 'dark-state', active: active });
             }
-
-            \(Self.nativeDarkHeuristicJS)
 
             let evaluating = false;
             function evaluate(forceReapply) {
@@ -794,22 +802,15 @@ public final class DarkReaderEngine: @unchecked Sendable {
                     }
 
                     const wasEnabled = Boolean(window.DarkReader && window.DarkReader.isEnabled());
-                    removePrePaintGuard();
                     if (wasEnabled && !forceReapply) {
+                        removePrePaintGuard();
                         // Avoid destructive DarkReader disable->enable CSSOM teardown on routine SPA class mutations
                         // (e.g. Wikipedia/React adding 'loaded'/'js-enabled'). Only tear down if the page explicitly
                         // switched into a native dark theme marker or dark color-scheme meta tag.
                         const themeMode = (window.__dysprosiumDarkTheme && typeof window.__dysprosiumDarkTheme.mode === 'number')
                             ? window.__dysprosiumDarkTheme.mode : 1;
                         if (themeMode === 1) {
-                            const docEl = document.documentElement;
-                            const metaCS = document.querySelector('meta[name="color-scheme"]');
-                            const metaContent = (metaCS && metaCS.content) ? metaCS.content.trim().toLowerCase() : '';
-                            const switchedToNativeDark = hasDarkMarker(docEl)
-                                || hasDarkMarker(document.body)
-                                || metaContent === 'dark'
-                                || metaContent === 'only dark';
-                            if (!switchedToNativeDark) {
+                            if (!hasCheapDarkMarker()) {
                                 notifyNative(true);
                                 return;
                             }
@@ -825,10 +826,22 @@ public final class DarkReaderEngine: @unchecked Sendable {
 
                     const desiredMode = (window.__dysprosiumDarkTheme && typeof window.__dysprosiumDarkTheme.mode === 'number')
                         ? window.__dysprosiumDarkTheme.mode : (\(activePreset.isDarkScheme ? 1 : 0));
-                    if (!wasEnabled && desiredMode === 1 && isNativelyDarkDocument()) {
-                        activationRequested = false;
-                        notifyNative(false);
-                        return;
+                    if (!wasEnabled && desiredMode === 1) {
+                        // Fast-path cheap DOM/meta dark check before touching pre-paint guard or forcing getComputedStyle().
+                        if (hasCheapDarkMarker()) {
+                            removePrePaintGuard();
+                            activationRequested = false;
+                            notifyNative(false);
+                            return;
+                        }
+                        removePrePaintGuard();
+                        if (isNativelyDarkDocument()) {
+                            activationRequested = false;
+                            notifyNative(false);
+                            return;
+                        }
+                    } else if (window.DarkReader && window.__dysprosiumDarkTheme) {
+                        removePrePaintGuard();
                     }
 
                     if (window.DarkReader && window.__dysprosiumDarkTheme) {
@@ -915,11 +928,90 @@ public final class DarkReaderEngine: @unchecked Sendable {
             window.addEventListener('load', function() {
                 removePrePaintGuard();
                 if (lastPostedState === null && !activationRequested) evaluate(false);
-                if (window.DarkReader && window.DarkReader.isEnabled() && window.__dysprosiumDarkTheme && typeof window.__dysprosiumScheduleDarkRefine === 'function') {
-                    window.__dysprosiumScheduleDarkRefine(window.__dysprosiumDarkTheme);
+                if (window.DarkReader && window.DarkReader.isEnabled() && window.__dysprosiumDarkTheme
+                    && typeof window.__dysprosiumScheduleDarkRefine === 'function'
+                    && !window.__dysprosiumRefineCompleteDone) {
+                    window.__dysprosiumScheduleDarkRefine(window.__dysprosiumDarkTheme, true);
                 }
             }, { once: true });
             window.addEventListener('popstate', scheduleReevaluate);
+        })();
+        """
+    }
+
+    /// Cached constant JS runtime bootstrap containing `darkreader.min.js`, `surfaceRefinementJS`,
+    /// the pre-filtered cross-origin CSS fetch bridge, and `window.__dysprosiumActivateDark(theme, fixes)`.
+    /// Evaluating this constant string separately from per-host theme/fixes allows JSC bytecode caching.
+    public var staticRuntimeBootstrapScript: String {
+        fixesLock.lock()
+        if let existing = cachedStaticBootstrapJS {
+            fixesLock.unlock()
+            return existing
+        }
+        fixesLock.unlock()
+
+        let runtimeJS = ensureRuntimeJSLoaded()
+        guard !runtimeJS.isEmpty else { return "" }
+
+        let built = """
+        (function() {
+            try {
+                if (typeof window.__dysprosiumActivateDark === 'function' && window.DarkReader) return;
+                \(Self.surfaceRefinementJS)
+                if (!window.DarkReader) {
+                    \(runtimeJS)
+                }
+                \(Self.fetchMethodBridgeJS)
+                window.__dysprosiumActivateDark = function(theme, fixes) {
+                    try {
+                        window.__dysprosiumDarkTheme = theme;
+                        window.__dysprosiumDarkFixes = fixes;
+                        if (window.DarkReader) {
+                            if (typeof window.__dysprosiumCleanupDarkSurface === 'function') {
+                                window.__dysprosiumCleanupDarkSurface();
+                            }
+                            window.DarkReader.enable(theme, fixes || { disableStyleSheetsProxy: false });
+                            if (typeof window.__dysprosiumScheduleDarkRefine === 'function') {
+                                window.__dysprosiumScheduleDarkRefine(theme);
+                            }
+                            if (typeof window.__dysprosiumNotifyDarkActive === 'function') {
+                                window.__dysprosiumNotifyDarkActive(true);
+                            }
+                        }
+                    } catch (err) {
+                        window.__dysprosiumDarkErr = 'activate:' + String(err);
+                    }
+                };
+            } catch (err) {
+                window.__dysprosiumDarkErr = 'bootstrap:' + String(err);
+            }
+        })();
+        """
+
+        fixesLock.lock()
+        if let existing = cachedStaticBootstrapJS {
+            fixesLock.unlock()
+            return existing
+        }
+        cachedStaticBootstrapJS = built
+        fixesLock.unlock()
+        return built
+    }
+
+    /// Small per-host script invoking `window.__dysprosiumActivateDark(theme, fixes)` after
+    /// `staticRuntimeBootstrapScript` has been evaluated.
+    public func makeApplyDarkThemeScript(
+        forHost host: String?,
+        preset: WebDarkThemePreset? = nil
+    ) -> String {
+        let activePreset = preset ?? themePreset
+        let fixJSON = dynamicFix(forHost: host).toJSONLiteral(preset: activePreset)
+        let themeJSON = activePreset.themeJSONLiteral
+        return """
+        (function() {
+            if (typeof window.__dysprosiumActivateDark === 'function') {
+                window.__dysprosiumActivateDark(\(themeJSON), \(fixJSON));
+            }
         })();
         """
     }
@@ -946,29 +1038,7 @@ public final class DarkReaderEngine: @unchecked Sendable {
                 if (!window.DarkReader) {
                     \(runtimeJS)
                 }
-                if (window.DarkReader && typeof window.DarkReader.setFetchMethod === 'function' && !window.__dysprosiumFetchHooked) {
-                    window.__dysprosiumFetchHooked = true;
-                    window.DarkReader.setFetchMethod(function(url) {
-                        try {
-                            const resolved = new URL(String(url), window.location.href);
-                            if (resolved.origin === window.location.origin) {
-                                return window.fetch(resolved.href, { cache: 'force-cache' });
-                            }
-                        } catch (_) {}
-                        const handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.\(Self.fetchMessageHandlerName);
-                        if (!handler) return window.fetch(url);
-                        return handler.postMessage({ url: String(url) }).then(function(resp) {
-                            if (!resp || !resp.ok) {
-                                return new Response('', { status: (resp && resp.status) || 502 });
-                            }
-                            const headers = new Headers();
-                            if (resp.contentType) headers.set('content-type', resp.contentType);
-                            return new Response(resp.text || '', { status: resp.status || 200, headers: headers });
-                        }).catch(function() {
-                            return window.fetch(url);
-                        });
-                    });
-                }
+                \(Self.fetchMethodBridgeJS)
                 if (window.DarkReader) {
                     if (typeof window.__dysprosiumCleanupDarkSurface === 'function') {
                         window.__dysprosiumCleanupDarkSurface();
@@ -1061,28 +1131,7 @@ public final class DarkReaderEngine: @unchecked Sendable {
                 if (drLoaded && window.DarkReader) return true;
                 try {
                     \(runtimeJS)
-                    if (window.DarkReader && typeof window.DarkReader.setFetchMethod === 'function') {
-                        window.DarkReader.setFetchMethod(function(url) {
-                            try {
-                                const resolved = new URL(String(url), window.location.href);
-                                if (resolved.origin === window.location.origin) {
-                                    return window.fetch(resolved.href, { cache: 'force-cache' });
-                                }
-                            } catch (_) {}
-                            const handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.\(Self.fetchMessageHandlerName);
-                            if (!handler) return window.fetch(url);
-                            return handler.postMessage({ url: String(url) }).then(function(resp) {
-                                if (!resp || !resp.ok) {
-                                    return new Response('', { status: (resp && resp.status) || 502 });
-                                }
-                                const headers = new Headers();
-                                if (resp.contentType) headers.set('content-type', resp.contentType);
-                                return new Response(resp.text || '', { status: resp.status || 200, headers: headers });
-                            }).catch(function() {
-                                return window.fetch(url);
-                            });
-                        });
-                    }
+                    \(Self.fetchMethodBridgeJS)
                     drLoaded = Boolean(window.DarkReader);
                 } catch (err) {
                     window.__dysprosiumDarkErr = 'load:' + String(err);
@@ -1153,6 +1202,38 @@ public final class DarkReaderEngine: @unchecked Sendable {
         """
     }
 
+    private static let fetchMethodBridgeJS = """
+                if (window.DarkReader && typeof window.DarkReader.setFetchMethod === 'function' && !window.__dysprosiumFetchHooked) {
+                    window.__dysprosiumFetchHooked = true;
+                    const DY_NON_CSS_EXT_RE = /\\.(?:png|jpe?g|gif|webp|avif|ico|bmp|woff2?|ttf|otf|eot|mp4|webm|m4s|mp3|m4a|svg)$/i;
+                    window.DarkReader.setFetchMethod(function(url) {
+                        let resolvedHref = String(url);
+                        try {
+                            const resolved = new URL(resolvedHref, window.location.href);
+                            resolvedHref = resolved.href;
+                            if (resolved.origin === window.location.origin) {
+                                return window.fetch(resolvedHref, { cache: 'force-cache' });
+                            }
+                            if (DY_NON_CSS_EXT_RE.test(resolved.pathname)) {
+                                return Promise.resolve(new Response('', { status: 415 }));
+                            }
+                        } catch (_) {}
+                        const handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.\(fetchMessageHandlerName);
+                        if (!handler) return window.fetch(url);
+                        return handler.postMessage({ url: resolvedHref }).then(function(resp) {
+                            if (!resp || !resp.ok) {
+                                return new Response('', { status: (resp && resp.status) || 502 });
+                            }
+                            const headers = new Headers();
+                            if (resp.contentType) headers.set('content-type', resp.contentType);
+                            return new Response(resp.text || '', { status: resp.status || 200, headers: headers });
+                        }).catch(function() {
+                            return window.fetch(url);
+                        });
+                    });
+                }
+    """
+
     /// Reversible, zero-canvas, computed-style refinement pass complementing Dark Reader 4.9.135:
     /// 1. Darkens leaked bright neutral stops inside CSS-var gradients (e.g. Tailwind v4 `linear-gradient(..., #fff, rgba(var(--accent-rgb), .08))`)
     ///    while preserving chromatic accent tints and gradient geometry.
@@ -1163,10 +1244,30 @@ public final class DarkReaderEngine: @unchecked Sendable {
             if (!window.__dysprosiumRefineInstalled) {
                 window.__dysprosiumRefineInstalled = true;
                 const REFINE_STYLE_ID = '__dy_dark_refine';
+                const SVG_CACHE_MAX = 128;
                 const svgDecisionCache = new Map();
                 let refineTimer = null;
                 let refineSecondTimer = null;
+                let refineScheduledAtComplete = false;
+                let refineRanAtComplete = false;
 
+                function dySvgCacheKey(src) {
+                    if (!src.startsWith('data:') && src.length <= 256) return src;
+                    let h1 = 0x811c9dc5, h2 = 0x01000193;
+                    for (let i = 0; i < src.length; i++) {
+                        const c = src.charCodeAt(i);
+                        h1 = Math.imul(h1 ^ c, 0x01000193);
+                        h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b);
+                    }
+                    return 'd#' + src.length + '#' + (h1 >>> 0).toString(16) + '#' + (h2 >>> 0).toString(16);
+                }
+                function dyCacheSvgDecision(key, val) {
+                    if (svgDecisionCache.size >= SVG_CACHE_MAX && !svgDecisionCache.has(key)) {
+                        const oldest = svgDecisionCache.keys().next().value;
+                        if (oldest !== undefined) svgDecisionCache.delete(oldest);
+                    }
+                    svgDecisionCache.set(key, val);
+                }
                 function dyParseRGBA(str) {
                     if (!str || str === 'transparent') return { r: 0, g: 0, b: 0, a: 0 };
                     const m = str.match(/rgba?\\(\\s*([\\d.]+)[,\\s]+([\\d.]+)[,\\s]+([\\d.]+)(?:[,/\\s]+([\\d.]+))?\\s*\\)/i);
@@ -1198,13 +1299,23 @@ public final class DarkReaderEngine: @unchecked Sendable {
                     const rgba = dyParseRGBA(t);
                     return rgba ? { r: rgba.r, g: rgba.g, b: rgba.b } : null;
                 }
-                function dyEffectiveBgLightness(el) {
+                function dyEffectiveBgLightness(el, darkenedSet, baseLum, bgLumCache) {
                     let cur = el;
                     while (cur && cur.nodeType === 1) {
+                        if (darkenedSet && darkenedSet.has(cur)) return baseLum;
+                        if (bgLumCache && bgLumCache.has(cur)) {
+                            const cached = bgLumCache.get(cur);
+                            if (cached !== null) return cached;
+                            cur = cur.parentElement;
+                            continue;
+                        }
                         const c = dyParseRGBA(getComputedStyle(cur).backgroundColor);
                         if (c && c.a >= 0.45) {
-                            return (0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b) / 255;
+                            const lum = (0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b) / 255;
+                            if (bgLumCache) bgLumCache.set(cur, lum);
+                            return lum;
                         }
+                        if (bgLumCache) bgLumCache.set(cur, null);
                         cur = cur.parentElement;
                     }
                     return 0.05;
@@ -1242,17 +1353,21 @@ public final class DarkReaderEngine: @unchecked Sendable {
                 function dyEnsureRefineStyle(textColor) {
                     const parent = document.head || document.documentElement;
                     let st = document.getElementById(REFINE_STYLE_ID);
-                    if (!st) {
+                    const ink = textColor || '#f2f2f7';
+                    const isNew = !st;
+                    if (isNew) {
                         st = document.createElement('style');
                         st.id = REFINE_STYLE_ID;
                         st.className = 'darkreader';
                     }
-                    const ink = textColor || '#f2f2f7';
-                    st.textContent =
-                        'html body [data-dy-grad="1"][data-dy-grad="1"]{background-image:var(--dy-grad-img)!important;}' +
-                        'html body [data-dy-grad-bg="1"][data-dy-grad-bg="1"]{background-color:var(--dy-grad-bg)!important;}' +
-                        'html body img[data-dy-dark-svg="1"][data-dy-dark-svg="1"]{filter:invert(1) hue-rotate(180deg)!important;}' +
-                        'html body [data-dy-dark-bar="1"][data-dy-dark-bar="1"]{background-color:' + ink + '!important;}';
+                    if (isNew || (st.dataset && st.dataset.ink !== ink)) {
+                        if (st.dataset) st.dataset.ink = ink;
+                        st.textContent =
+                            'html body [data-dy-grad="1"][data-dy-grad="1"]{background-image:var(--dy-grad-img)!important;}' +
+                            'html body [data-dy-grad-bg="1"][data-dy-grad-bg="1"]{background-color:var(--dy-grad-bg)!important;}' +
+                            'html body img[data-dy-dark-svg="1"][data-dy-dark-svg="1"]{filter:invert(1) hue-rotate(180deg)!important;}' +
+                            'html body [data-dy-dark-bar="1"][data-dy-dark-bar="1"]{background-color:' + ink + '!important;}';
+                    }
                     if (parent && parent.lastElementChild !== st) {
                         parent.appendChild(st);
                     }
@@ -1261,6 +1376,9 @@ public final class DarkReaderEngine: @unchecked Sendable {
                 window.__dysprosiumCleanupDarkSurface = function() {
                     if (refineTimer) { clearTimeout(refineTimer); refineTimer = null; }
                     if (refineSecondTimer) { clearTimeout(refineSecondTimer); refineSecondTimer = null; }
+                    refineScheduledAtComplete = false;
+                    refineRanAtComplete = false;
+                    window.__dysprosiumRefineCompleteDone = false;
                     try {
                         const st = document.getElementById(REFINE_STYLE_ID);
                         if (st && st.parentNode) st.parentNode.removeChild(st);
@@ -1285,12 +1403,19 @@ public final class DarkReaderEngine: @unchecked Sendable {
                     const baseRGB = Array.isArray(theme._dyBaseRGB) ? theme._dyBaseRGB : [0, 0, 0];
                     const elevRGB = Array.isArray(theme._dyElevRGB) ? theme._dyElevRGB : [12, 13, 15];
                     const textInk = theme.darkSchemeTextColor || '#f2f2f7';
-                    dyEnsureRefineStyle(textInk);
-
                     const baseCss = 'rgb(' + baseRGB[0] + ', ' + baseRGB[1] + ', ' + baseRGB[2] + ')';
+                    const baseLum = (0.2126 * baseRGB[0] + 0.7152 * baseRGB[1] + 0.0722 * baseRGB[2]) / 255;
                     const skipTags = { IMG:1, VIDEO:1, CANVAS:1, SVG:1, PATH:1, SCRIPT:1, STYLE:1, NOSCRIPT:1, LINK:1, META:1, IFRAME:1, CODE:1, PRE:1 };
 
-                    // 1. Leaked bright CSS gradients (e.g. Tailwind v4 var() + linear-gradient(..., #fff))
+                    // READ PHASE: collect all computed styles & geometry before any DOM mutation (zero forced sync layouts).
+                    const gradWrites = [];
+                    const gradBgDarkened = new Set();
+                    const bgLumCache = new Map();
+                    const svgSyncWrites = [];
+                    const svgAsyncFetches = [];
+                    const barWrites = [];
+
+                    // Pass 1 (READ): Leaked bright CSS gradients (e.g. Tailwind v4 var() + linear-gradient(..., #fff))
                     try {
                         const all = document.body.getElementsByTagName('*');
                         const limit = Math.min(all.length, 1400);
@@ -1320,21 +1445,21 @@ public final class DarkReaderEngine: @unchecked Sendable {
                                 return full;
                             });
                             if (mutated) {
-                                el.style.setProperty('--dy-grad-img', remapped);
-                                el.setAttribute('data-dy-grad', '1');
+                                let setBg = false;
                                 const bgC = dyParseRGBA(cs.backgroundColor);
                                 if (bgC && bgC.a > 0.2) {
                                     const slBG = dyRGBToSL(bgC.r, bgC.g, bgC.b);
                                     if (slBG.l > 0.72 && slBG.s < 0.25) {
-                                        el.style.setProperty('--dy-grad-bg', baseCss);
-                                        el.setAttribute('data-dy-grad-bg', '1');
+                                        setBg = true;
+                                        gradBgDarkened.add(el);
                                     }
                                 }
+                                gradWrites.push({ el: el, remapped: remapped, setBg: setBg });
                             }
                         }
                     } catch (_) {}
 
-                    // 2. Dark monochrome same-origin SVG <img> brand logos
+                    // Pass 2 (READ): Dark monochrome same-origin SVG <img> brand logos
                     try {
                         const imgs = document.querySelectorAll('img[src]');
                         let checked = 0;
@@ -1360,10 +1485,11 @@ public final class DarkReaderEngine: @unchecked Sendable {
                             if (rect.width < 12 || rect.height < 10 || rect.width > 380 || rect.height > 96) continue;
                             const cs = getComputedStyle(img);
                             if (cs.filter && cs.filter.indexOf('invert(') !== -1) continue;
-                            if (dyEffectiveBgLightness(img.parentElement) >= 0.35) continue;
+                            if (dyEffectiveBgLightness(img.parentElement, gradBgDarkened, baseLum, bgLumCache) >= 0.35) continue;
 
-                            if (svgDecisionCache.has(src)) {
-                                if (svgDecisionCache.get(src)) img.setAttribute('data-dy-dark-svg', '1');
+                            const cacheKey = dySvgCacheKey(src);
+                            if (svgDecisionCache.has(cacheKey)) {
+                                if (svgDecisionCache.get(cacheKey)) svgSyncWrites.push(img);
                                 continue;
                             }
                             if (isDataSVG) {
@@ -1374,25 +1500,15 @@ public final class DarkReaderEngine: @unchecked Sendable {
                                     rawSVG = src.slice(0, comma).includes('base64') ? atob(body) : decodeURIComponent(body);
                                 }
                                 const shouldInvert = dyAnalyzeSVGText(rawSVG);
-                                svgDecisionCache.set(src, shouldInvert);
-                                if (shouldInvert) img.setAttribute('data-dy-dark-svg', '1');
+                                dyCacheSvgDecision(cacheKey, shouldInvert);
+                                if (shouldInvert) svgSyncWrites.push(img);
                             } else {
-                                (function(targetImg, targetSrc) {
-                                    window.fetch(targetSrc, { cache: 'force-cache' }).then(function(r) {
-                                        return r && r.ok ? r.text() : '';
-                                    }).then(function(txt) {
-                                        const shouldInvert = dyAnalyzeSVGText(txt);
-                                        svgDecisionCache.set(targetSrc, shouldInvert);
-                                        if (shouldInvert && window.DarkReader && window.DarkReader.isEnabled() && window.__dysprosiumDarkTheme && window.__dysprosiumDarkTheme.mode === 1) {
-                                            targetImg.setAttribute('data-dy-dark-svg', '1');
-                                        }
-                                    }).catch(function() {});
-                                })(img, src);
+                                svgAsyncFetches.push({ img: img, src: src, cacheKey: cacheKey });
                             }
                         }
                     } catch (_) {}
 
-                    // 3. CSS-drawn dark hamburger / menu icon bars inside dark header/nav buttons
+                    // Pass 3 (READ): CSS-drawn dark hamburger / menu icon bars inside dark header/nav buttons
                     try {
                         const btns = document.querySelectorAll('header button, nav button, header [role="button"], nav [role="button"]');
                         const maxBtns = Math.min(btns.length, 30);
@@ -1401,10 +1517,11 @@ public final class DarkReaderEngine: @unchecked Sendable {
                             if ((btn.textContent || '').trim().length > 0) continue;
                             const br = btn.getBoundingClientRect();
                             if (br.width < 12 || br.width > 60 || br.height < 12 || br.height > 60) continue;
-                            if (dyEffectiveBgLightness(btn) >= 0.30) continue;
+                            if (dyEffectiveBgLightness(btn, gradBgDarkened, baseLum, bgLumCache) >= 0.30) continue;
                             const spans = btn.querySelectorAll('span, div');
                             for (let j = 0; j < spans.length; j++) {
                                 const bar = spans[j];
+                                if (bar.hasAttribute('data-dy-dark-bar')) continue;
                                 if ((bar.textContent || '').trim().length > 0) continue;
                                 const r = bar.getBoundingClientRect();
                                 const isHorizBar = r.height >= 1 && r.height <= 4.5 && r.width >= 10;
@@ -1414,17 +1531,60 @@ public final class DarkReaderEngine: @unchecked Sendable {
                                 if (!c || c.a < 0.5) continue;
                                 const lum = (0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b) / 255;
                                 if (lum < 0.30) {
-                                    bar.setAttribute('data-dy-dark-bar', '1');
+                                    barWrites.push(bar);
                                 }
                             }
                         }
                     } catch (_) {}
+
+                    // WRITE PHASE: batch all DOM/style mutations after reads complete.
+                    try {
+                        dyEnsureRefineStyle(textInk);
+                        for (let i = 0; i < gradWrites.length; i++) {
+                            const w = gradWrites[i];
+                            w.el.style.setProperty('--dy-grad-img', w.remapped);
+                            w.el.setAttribute('data-dy-grad', '1');
+                            if (w.setBg) {
+                                w.el.style.setProperty('--dy-grad-bg', baseCss);
+                                w.el.setAttribute('data-dy-grad-bg', '1');
+                            }
+                        }
+                        for (let i = 0; i < svgSyncWrites.length; i++) {
+                            svgSyncWrites[i].setAttribute('data-dy-dark-svg', '1');
+                        }
+                        for (let i = 0; i < barWrites.length; i++) {
+                            barWrites[i].setAttribute('data-dy-dark-bar', '1');
+                        }
+                        for (let i = 0; i < svgAsyncFetches.length; i++) {
+                            const item = svgAsyncFetches[i];
+                            (function(targetImg, targetSrc, targetKey) {
+                                window.fetch(targetSrc, { cache: 'force-cache' }).then(function(r) {
+                                    return r && r.ok ? r.text() : '';
+                                }).then(function(txt) {
+                                    const shouldInvert = dyAnalyzeSVGText(txt);
+                                    dyCacheSvgDecision(targetKey, shouldInvert);
+                                    if (shouldInvert && window.DarkReader && window.DarkReader.isEnabled() && window.__dysprosiumDarkTheme && window.__dysprosiumDarkTheme.mode === 1) {
+                                        targetImg.setAttribute('data-dy-dark-svg', '1');
+                                    }
+                                }).catch(function() {});
+                            })(item.img, item.src, item.cacheKey);
+                        }
+                    } catch (_) {}
+
+                    if (document.readyState === 'complete') {
+                        refineRanAtComplete = true;
+                        window.__dysprosiumRefineCompleteDone = true;
+                    }
                 }
 
-                window.__dysprosiumScheduleDarkRefine = function(theme) {
+                window.__dysprosiumScheduleDarkRefine = function(theme, fromLoadEvent) {
+                    if (!theme || theme.mode !== 1) return;
+                    if (fromLoadEvent && (refineRanAtComplete || refineScheduledAtComplete)) return;
                     if (refineTimer) clearTimeout(refineTimer);
                     if (refineSecondTimer) clearTimeout(refineSecondTimer);
-                    if (!theme || theme.mode !== 1) return;
+                    if (document.readyState === 'complete') {
+                        refineScheduledAtComplete = true;
+                    }
                     refineTimer = setTimeout(function() {
                         dyRunRefinePass(theme);
                     }, 30);
@@ -1457,6 +1617,18 @@ public final class DarkReaderEngine: @unchecked Sendable {
                 return /(?:^|\\s)(?:dark|dark-mode|dark_mode|theme-dark|night|night-mode|skin-theme-clientpref-night)(?:\\s|$)/.test(cls);
             }
 
+            function hasCheapDarkMarker() {
+                const docEl = document.documentElement;
+                if (!docEl) return false;
+                if (hasDarkMarker(docEl) || hasDarkMarker(document.body)) return true;
+                const meta = document.querySelector('meta[name="color-scheme"]');
+                if (meta && meta.content) {
+                    const c = meta.content.trim().toLowerCase();
+                    if (c === 'dark' || c === 'only dark') return true;
+                }
+                return false;
+            }
+
             function sampleEffectiveBgLightness(el) {
                 let cur = el;
                 while (cur && cur.nodeType === 1) {
@@ -1470,13 +1642,7 @@ public final class DarkReaderEngine: @unchecked Sendable {
             function isNativelyDarkDocument() {
                 const docEl = document.documentElement;
                 if (!docEl) return false;
-                if (hasDarkMarker(docEl) || hasDarkMarker(document.body)) return true;
-
-                const meta = document.querySelector('meta[name="color-scheme"]');
-                if (meta && meta.content) {
-                    const c = meta.content.trim().toLowerCase();
-                    if (c === 'dark' || c === 'only dark') return true;
-                }
+                if (hasCheapDarkMarker()) return true;
 
                 const rootCS = getComputedStyle(docEl);
                 if (rootCS.colorScheme === 'dark') return true;
@@ -1523,7 +1689,7 @@ public final class DarkReaderEngine: @unchecked Sendable {
     /// Fulfills cross-origin CSS stylesheet fetches requested by Dark Reader Dynamic Mode
     /// via `WKScriptMessageHandlerWithReply` using an ephemeral, cookieless session,
     /// strict `text/css` MIME verification, and SSRF validation on initial URL + redirects.
-    public func handleCrossOriginStylesheetFetch(urlString: String) async -> [String: Any] {
+    public func handleCrossOriginStylesheetFetch(urlString: String, isPrivate: Bool = false) async -> [String: Any] {
         guard let url = URL(string: urlString),
               let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https" else {
@@ -1532,12 +1698,17 @@ public final class DarkReaderEngine: @unchecked Sendable {
 
         // Fast-path reject binary image/font URLs before touching DNS or the network.
         let ext = url.pathExtension.lowercased()
-        if ["png", "jpg", "jpeg", "webp", "gif", "avif", "ico", "bmp", "woff", "woff2", "ttf", "otf", "mp4", "webm", "svg", "html", "json", "xml"].contains(ext) {
+        if ["png", "jpg", "jpeg", "webp", "gif", "avif", "ico", "bmp", "woff", "woff2", "ttf", "otf", "eot", "mp4", "webm", "m4s", "mp3", "m4a", "svg", "html", "json", "xml"].contains(ext) {
             return ["ok": false, "status": 415]
         }
 
+        // Fast-path short-TTL negative cache for extensionless CDN non-CSS/forbidden URLs.
+        if !isPrivate, let cachedNegStatus = cachedNegativeStatus(for: urlString) {
+            return ["ok": false, "status": cachedNegStatus]
+        }
+
         // Fast-path in-memory cache hit BEFORE running DNS `getaddrinfo()` (only validated public URLs are cached).
-        if let cached = stylesheetCache.object(forKey: urlString) {
+        if !isPrivate, let cached = stylesheetCache.object(forKey: urlString) {
             return FetchReply(
                 ok: true,
                 status: 200,
@@ -1552,7 +1723,8 @@ public final class DarkReaderEngine: @unchecked Sendable {
         let normalizedHost = url.host(percentEncoded: false)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased() ?? ""
-        let hostAlreadyValidated = !normalizedHost.isEmpty
+        let hostAlreadyValidated = !isPrivate
+            && !normalizedHost.isEmpty
             && url.user == nil
             && url.password == nil
             && isValidatedPublicHostCached(normalizedHost)
@@ -1562,16 +1734,21 @@ public final class DarkReaderEngine: @unchecked Sendable {
                 Self.isAllowedPublicStylesheetURL(url)
             }.value
             guard isAllowed else {
+                if !isPrivate {
+                    recordNegativeFetchStatus(403, for: urlString)
+                }
                 return ["ok": false, "status": 403]
             }
-            if !normalizedHost.isEmpty {
+            if !isPrivate, !normalizedHost.isEmpty {
                 recordValidatedPublicHost(normalizedHost)
             }
         }
 
         let cache = stylesheetCache
-        let reply = await fetchCoordinator.fetch(urlString: urlString) {
-            if let cached = cache.object(forKey: urlString) {
+        // Isolate Private tab fetches from Regular tab in-flight coalescing as well as shared caches.
+        let coordinatorKey = isPrivate ? "private:\(UUID().uuidString):\(urlString)" : urlString
+        let reply = await fetchCoordinator.fetch(urlString: coordinatorKey) {
+            if !isPrivate, let cached = cache.object(forKey: urlString) {
                 return FetchReply(
                     ok: true,
                     status: 200,
@@ -1585,18 +1762,49 @@ public final class DarkReaderEngine: @unchecked Sendable {
             request.setValue("text/css,*/*;q=0.1", forHTTPHeaderField: "Accept")
             request.setValue(HLSStreamEngine.iosSafariUserAgent, forHTTPHeaderField: "User-Agent")
 
-            let task = Self.corsFetchSession.dataTask(with: request)
+            let lease = SystemProxyBridge.acquireSessionLease(for: .darkReaderStylesheet, targetURL: url)
+            defer { lease.release() }
+            let task = lease.session.dataTask(with: request)
             let delegate = BoundedCSSFetchDelegate(maxBytes: Self.maxStylesheetBytes)
             task.delegate = delegate
             let fetched = await delegate.awaitResult(for: task)
             _ = delegate
-            if fetched.ok, fetched.cacheable, let text = fetched.text {
+            if !isPrivate, fetched.ok, fetched.cacheable, let text = fetched.text {
                 let entry = CachedStylesheet(contentType: fetched.contentType ?? "text/css; charset=utf-8", text: text)
                 cache.setObject(entry, forKey: urlString, cost: text.utf8.count)
             }
             return fetched
         }
+        if !isPrivate, !reply.ok && (reply.status == 415 || reply.status == 403) {
+            recordNegativeFetchStatus(reply.status, for: urlString)
+        }
         return reply.toDictionary()
+    }
+
+    private func cachedNegativeStatus(for urlString: String) -> Int? {
+        let now = ContinuousClock.now
+        negativeCacheLock.lock()
+        defer { negativeCacheLock.unlock() }
+        guard let entry = negativeFetchCache[urlString] else { return nil }
+        if now < entry.expiry {
+            return entry.status
+        }
+        negativeFetchCache.removeValue(forKey: urlString)
+        return nil
+    }
+
+    private func recordNegativeFetchStatus(_ status: Int, for urlString: String) {
+        let now = ContinuousClock.now
+        let expiry = now + Self.negativeFetchTTL
+        negativeCacheLock.lock()
+        if negativeFetchCache.count >= Self.maxNegativeFetchCacheCount && negativeFetchCache[urlString] == nil {
+            negativeFetchCache = negativeFetchCache.filter { now < $0.value.expiry }
+            if negativeFetchCache.count >= Self.maxNegativeFetchCacheCount {
+                negativeFetchCache.removeAll(keepingCapacity: true)
+            }
+        }
+        negativeFetchCache[urlString] = NegativeFetchEntry(status: status, expiry: expiry)
+        negativeCacheLock.unlock()
     }
 
     // MARK: - SSRF Protection (Public IP / Redirect / Host Validation)
@@ -1749,6 +1957,10 @@ public final class DarkReaderEngine: @unchecked Sendable {
         if bytes[0] == 0xFF { return false }
         // Documentation (2001:db8::/32)
         if bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x0D && bytes[3] == 0xB8 { return false }
+        // 6to4 (2002::/16, deprecated RFC 7526)
+        if bytes[0] == 0x20 && bytes[1] == 0x02 { return false }
+        // Teredo (2001:0000::/32)
+        if bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x00 && bytes[3] == 0x00 { return false }
         return true
     }
 

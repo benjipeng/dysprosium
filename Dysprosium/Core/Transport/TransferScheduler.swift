@@ -55,7 +55,7 @@ public final class TransferScheduler {
     nonisolated(unsafe) private var foregroundObserverToken: NSObjectProtocol?
 
     public init(
-        store: TransferStore? = try? TransferStore(),
+        store: TransferStore? = try? TransferStore(deferOpen: true),
         resolver: MediaResolver? = nil,
         rangeEngine: RangeTransferEngine = RangeTransferEngine(),
         hlsEngine: HLSStreamEngine = HLSStreamEngine()

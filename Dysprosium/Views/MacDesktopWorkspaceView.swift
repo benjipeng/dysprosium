@@ -223,9 +223,9 @@ struct MacDesktopWorkspaceView: View {
         .background(Color(.systemBackground))
         .preferredColorScheme(effectiveColorScheme)
         .background {
-            // Installs the horizontal tab strip directly into the native macOS titlebar row
-            // spanning full width past the traffic lights to the right edge, with synchronized
-            // window appearance and unrestricted window resizing.
+            // Installs the native 3-item macOS titlebar toolbar (`[tabStrip, .flexibleSpace, tabOverview]`)
+            // so tabs drag-to-reorder cleanly while `.flexibleSpace` provides genuine AppKit window dragging
+            // and double-click zoom, with synchronized window appearance and unrestricted window resizing.
             MacTitlebarTabStripBridge(
                 browserStore: browserStore,
                 activeTab: $activeTab,
@@ -313,14 +313,84 @@ struct MacDesktopWorkspaceView: View {
 
 // MARK: - Titlebar-Hosted Horizontal Browser Tab Strip (`NSToolbar` + `NSUIViewToolbarItem`)
 
-struct MacTitlebarTabStripContent: View {
-    @Environment(\.dysprosiumTokens) private var tokens
-    @Bindable var browserStore: CleanroomBrowserStore
-    @Binding var activeWorkspaceTab: RootWorkspaceView.WorkspaceTab
+// MARK: - Persistent Observable Model for Titlebar `UIHostingController`
 
-    let onOpenTabOverview: () -> Void
-    let onNewProfile: () -> Void
-    let onManageProfiles: () -> Void
+/// Stable observable bridge held by `MacTitlebarTabStripBridge.Coordinator` so `UIHostingController.rootView`
+/// is installed once per window scene and never replaced across tab switches, drags, or resizes.
+@MainActor
+@Observable
+final class MacTitlebarHostModel {
+    let browserStore: CleanroomBrowserStore
+    var activeWorkspaceTab: RootWorkspaceView.WorkspaceTab
+    var tokens: DysprosiumTokens
+    var locale: Locale
+    var colorScheme: ColorScheme?
+    var maxTabStripWidth: CGFloat
+
+    @ObservationIgnored var onSelectWorkspaceTab: (RootWorkspaceView.WorkspaceTab) -> Void
+    @ObservationIgnored var onOpenTabOverview: () -> Void
+    @ObservationIgnored var onNewProfile: () -> Void
+    @ObservationIgnored var onManageProfiles: () -> Void
+    @ObservationIgnored var onDesiredTabStripWidthChanged: ((CGFloat) -> Void)?
+
+    init(
+        browserStore: CleanroomBrowserStore,
+        activeWorkspaceTab: RootWorkspaceView.WorkspaceTab,
+        tokens: DysprosiumTokens,
+        locale: Locale,
+        colorScheme: ColorScheme?,
+        maxTabStripWidth: CGFloat,
+        onSelectWorkspaceTab: @escaping (RootWorkspaceView.WorkspaceTab) -> Void,
+        onOpenTabOverview: @escaping () -> Void,
+        onNewProfile: @escaping () -> Void,
+        onManageProfiles: @escaping () -> Void
+    ) {
+        self.browserStore = browserStore
+        self.activeWorkspaceTab = activeWorkspaceTab
+        self.tokens = tokens
+        self.locale = locale
+        self.colorScheme = colorScheme
+        self.maxTabStripWidth = maxTabStripWidth
+        self.onSelectWorkspaceTab = onSelectWorkspaceTab
+        self.onOpenTabOverview = onOpenTabOverview
+        self.onNewProfile = onNewProfile
+        self.onManageProfiles = onManageProfiles
+    }
+
+    static func maxStripWidth(forWindowWidth windowWidth: CGFloat) -> CGFloat {
+        let reservedForChromeAndDrag = min(240, max(168, windowWidth * 0.22))
+        return max(180, floor(windowWidth - reservedForChromeAndDrag))
+    }
+}
+
+// MARK: - Titlebar-Hosted Horizontal Browser Tab Strip (`NSToolbar` + `NSUIViewToolbarItem`)
+
+struct MacTitlebarTabStripContent: View {
+    @Environment(\.scenePhase) private var scenePhase
+    @Bindable var model: MacTitlebarHostModel
+
+    @State private var measuredLeadingPillWidth: CGFloat = 0
+    @State private var draggingTabID: UUID?
+    @State private var dragStartMinX: CGFloat = 0
+    @State private var dragPointerDeltaX: CGFloat = 0
+    @GestureState private var activeDragGestureTabID: UUID? = nil
+
+    private var effectiveDraggingTabID: UUID? {
+        activeDragGestureTabID != nil ? draggingTabID : nil
+    }
+
+    private let tabSpacing: CGFloat = 5
+    private let maxTabWidth: CGFloat = 172
+    private let minTabWidth: CGFloat = 84
+    private let plusButtonWidth: CGFloat = 28
+
+    private var browserStore: CleanroomBrowserStore {
+        model.browserStore
+    }
+
+    private var tokens: DysprosiumTokens {
+        model.tokens
+    }
 
     private var activeSession: CleanroomWebKitSession {
         browserStore.activeSession
@@ -335,7 +405,203 @@ struct MacTitlebarTabStripContent: View {
         return matching.isEmpty ? browserStore.tabs : matching
     }
 
+    private var showsLeadingScopePill: Bool {
+        activeSession.isPrivate || browserStore.isMultiProfileEnabled
+    }
+
+    private struct StripGeometry {
+        let tabWidth: CGFloat
+        let tabsTotalWidth: CGFloat
+        let visibleTabsWidth: CGFloat
+        let needsScroll: Bool
+        let desiredStripWidth: CGFloat
+    }
+
+    private var stripGeometry: StripGeometry {
+        let count = max(1, scopedTabs.count)
+        let leadingReserve: CGFloat = showsLeadingScopePill
+            ? (measuredLeadingPillWidth > 10 ? measuredLeadingPillWidth + 6 : 86)
+            : 0
+        // Leading pad (6) + trailing pad (4) + gap before `+` (6) + `+` button (28)
+        let chromeOverhead = leadingReserve + plusButtonWidth + 16
+        let availableForTabs = max(minTabWidth, model.maxTabStripWidth - chromeOverhead)
+        let totalSpacing = CGFloat(count - 1) * tabSpacing
+        let fittedWidth = (availableForTabs - totalSpacing) / CGFloat(count)
+        let tabWidth = min(maxTabWidth, max(minTabWidth, floor(fittedWidth)))
+        let tabsTotalWidth = CGFloat(count) * tabWidth + totalSpacing
+        let needsScroll = tabsTotalWidth > availableForTabs + 1
+        let visibleTabsWidth = min(tabsTotalWidth, availableForTabs)
+        let desired = min(model.maxTabStripWidth, ceil(leadingReserve + visibleTabsWidth + plusButtonWidth + 16))
+        return StripGeometry(
+            tabWidth: tabWidth,
+            tabsTotalWidth: tabsTotalWidth,
+            visibleTabsWidth: visibleTabsWidth,
+            needsScroll: needsScroll,
+            desiredStripWidth: max(140, desired)
+        )
+    }
+
+    private func dragPartitionBounds(
+        for tab: CleanroomWebKitSession,
+        in currentTabs: [CleanroomWebKitSession],
+        stride: CGFloat
+    ) -> (minX: CGFloat, maxX: CGFloat) {
+        let matchingIndices = currentTabs.indices.filter { currentTabs[$0].isPinned == tab.isPinned }
+        let minIdx = matchingIndices.first ?? 0
+        let maxIdx = matchingIndices.last ?? max(0, currentTabs.count - 1)
+        return (CGFloat(minIdx) * stride, CGFloat(maxIdx) * stride)
+    }
+
+    private func activeDragOffset(for tabID: UUID, tabWidth: CGFloat) -> CGFloat {
+        let currentTabs = scopedTabs
+        guard effectiveDraggingTabID == tabID,
+              let currentIndex = currentTabs.firstIndex(where: { $0.id == tabID }) else {
+            return 0
+        }
+        let stride = tabWidth + tabSpacing
+        let bounds = dragPartitionBounds(for: currentTabs[currentIndex], in: currentTabs, stride: stride)
+        let desiredMinX = min(max(bounds.minX, dragStartMinX + dragPointerDeltaX), bounds.maxX)
+        return desiredMinX - CGFloat(currentIndex) * stride
+    }
+
+    private func handleTabDragChanged(tabID: UUID, value: DragGesture.Value, tabWidth: CGFloat) {
+        let currentTabs = scopedTabs
+        guard currentTabs.count > 1,
+              let currentIndex = currentTabs.firstIndex(where: { $0.id == tabID }) else {
+            return
+        }
+        let stride = tabWidth + tabSpacing
+
+        if draggingTabID != tabID {
+            draggingTabID = tabID
+            dragStartMinX = CGFloat(currentIndex) * stride
+            dragPointerDeltaX = value.location.x - value.startLocation.x
+            if activeSession.id != tabID {
+                browserStore.switchToTab(id: tabID)
+            }
+            model.onSelectWorkspaceTab(.browser)
+        } else {
+            dragPointerDeltaX = value.location.x - value.startLocation.x
+        }
+
+        let bounds = dragPartitionBounds(for: currentTabs[currentIndex], in: currentTabs, stride: stride)
+        let visualMinX = min(max(bounds.minX, dragStartMinX + dragPointerDeltaX), bounds.maxX)
+        let visualMidX = visualMinX + tabWidth * 0.5
+
+        if currentIndex + 1 < currentTabs.count {
+            let rightSlotMinX = CGFloat(currentIndex + 1) * stride
+            if visualMidX > rightSlotMinX + tabWidth * 0.55 {
+                let rightTab = currentTabs[currentIndex + 1]
+                withAnimation(.interactiveSpring(response: 0.20, dampingFraction: 0.86)) {
+                    _ = browserStore.moveTab(id: tabID, toSlotOf: rightTab.id)
+                }
+                return
+            }
+        }
+
+        if currentIndex > 0 {
+            let leftSlotMinX = CGFloat(currentIndex - 1) * stride
+            if visualMidX < leftSlotMinX + tabWidth * 0.45 {
+                let leftTab = currentTabs[currentIndex - 1]
+                withAnimation(.interactiveSpring(response: 0.20, dampingFraction: 0.86)) {
+                    _ = browserStore.moveTab(id: tabID, toSlotOf: leftTab.id)
+                }
+                return
+            }
+        }
+    }
+
+    private func resetTabDragState(animated: Bool) {
+        guard draggingTabID != nil || dragPointerDeltaX != 0 || dragStartMinX != 0 else { return }
+        if animated {
+            withAnimation(.interactiveSpring(response: 0.22, dampingFraction: 0.88)) {
+                draggingTabID = nil
+                dragPointerDeltaX = 0
+                dragStartMinX = 0
+            }
+        } else {
+            draggingTabID = nil
+            dragPointerDeltaX = 0
+            dragStartMinX = 0
+        }
+    }
+
+    @ViewBuilder
+    private func tabPillsRow(tabWidth: CGFloat) -> some View {
+        let tabs = scopedTabs
+        let tabCount = tabs.count
+        let unpinnedCount = tabs.reduce(0) { $0 + ($1.isPinned ? 0 : 1) }
+        HStack(spacing: tabSpacing) {
+            ForEach(tabs) { tab in
+                let isDragging = (effectiveDraggingTabID == tab.id)
+                MacDesktopTabPill(
+                    tab: tab,
+                    pillWidth: tabWidth,
+                    isSelected: model.activeWorkspaceTab == .browser && tab.id == activeSession.id,
+                    isActiveTab: tab.id == activeSession.id,
+                    tabCount: tabCount,
+                    canCloseOthers: unpinnedCount > (tab.isPinned ? 0 : 1),
+                    accent: tab.isPrivate ? tokens.privateAccent : tokens.accent,
+                    onSelect: {
+                        browserStore.switchToTab(id: tab.id)
+                        model.onSelectWorkspaceTab(.browser)
+                    },
+                    onClose: {
+                        browserStore.closeTab(id: tab.id)
+                    },
+                    onNewTab: {
+                        browserStore.openNewTab(isPrivate: activeSession.isPrivate, activate: true)
+                        model.onSelectWorkspaceTab(.browser)
+                    },
+                    onDuplicate: {
+                        browserStore.duplicateTab(id: tab.id)
+                        model.onSelectWorkspaceTab(.browser)
+                    },
+                    onTogglePin: {
+                        browserStore.setTabPinned(id: tab.id, pinned: !tab.isPinned)
+                    },
+                    onSleep: {
+                        browserStore.hibernateTab(id: tab.id)
+                    },
+                    onWake: {
+                        browserStore.wakeTab(id: tab.id, activate: false)
+                    },
+                    onCloseOthers: {
+                        browserStore.closeOtherTabs(keeping: tab.id)
+                    }
+                )
+                .scaleEffect(isDragging ? 1.03 : 1.0)
+                .shadow(
+                    color: isDragging ? Color.black.opacity(0.18) : .clear,
+                    radius: isDragging ? 6 : 0,
+                    y: isDragging ? 2 : 0
+                )
+                .offset(x: isDragging ? activeDragOffset(for: tab.id, tabWidth: tabWidth) : 0)
+                .zIndex(isDragging ? 20 : 0)
+                .highPriorityGesture(
+                    DragGesture(minimumDistance: 5, coordinateSpace: .named("macTabStrip"))
+                        .updating($activeDragGestureTabID) { _, state, _ in
+                            state = tab.id
+                        }
+                        .onChanged { value in
+                            handleTabDragChanged(tabID: tab.id, value: value, tabWidth: tabWidth)
+                        }
+                        .onEnded { _ in
+                            resetTabDragState(animated: true)
+                        },
+                    isEnabled: scopedTabs.count > 1
+                )
+                .id(tab.id)
+            }
+        }
+        .coordinateSpace(name: "macTabStrip")
+        .padding(.vertical, 2)
+        .fixedSize(horizontal: true, vertical: true)
+    }
+
     var body: some View {
+        let geom = stripGeometry
+
         HStack(spacing: 6) {
             // Optional Private or multi-Profile scope pill.
             if activeSession.isPrivate {
@@ -345,7 +611,7 @@ struct MacTitlebarTabStripContent: View {
                     } else {
                         browserStore.openNewTab(isPrivate: false, activate: true)
                     }
-                    activeWorkspaceTab = .browser
+                    model.onSelectWorkspaceTab(.browser)
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "hand.raised.fill")
@@ -361,18 +627,19 @@ struct MacTitlebarTabStripContent: View {
                 }
                 .buttonStyle(.plain)
                 .help(L("Return to Regular Tabs"))
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { measuredLeadingPillWidth = $0 }
             } else if browserStore.isMultiProfileEnabled {
                 Menu {
                     ProfileSwitcherMenuContent(
                         browserStore: browserStore,
                         selectedProfileID: browserStore.activeProfileID,
-                        onNewProfile: onNewProfile,
-                        onManageProfiles: onManageProfiles
+                        onNewProfile: model.onNewProfile,
+                        onManageProfiles: model.onManageProfiles
                     )
                     Divider()
                     Button {
                         browserStore.openNewTab(isPrivate: true, activate: true)
-                        activeWorkspaceTab = .browser
+                        model.onSelectWorkspaceTab(.browser)
                     } label: {
                         Label(L("New Private Tab"), systemImage: "hand.raised")
                     }
@@ -390,84 +657,106 @@ struct MacTitlebarTabStripContent: View {
                     .background(tokens.accentSubtleFill, in: Capsule())
                 }
                 .buttonStyle(.plain)
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { measuredLeadingPillWidth = $0 }
             }
 
-            // Scrollable horizontal browser tabs + inline `+` button clearing the traffic lights cleanly.
-            ScrollViewReader { scrollProxy in
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 5) {
-                        ForEach(scopedTabs) { tab in
-                            MacDesktopTabPill(
-                                tab: tab,
-                                isSelected: activeWorkspaceTab == .browser && tab.id == activeSession.id,
-                                canClose: scopedTabs.count > 1 || !tab.currentURLString.isEmpty || tab.activePDF != nil || tab.isPrivate,
-                                accent: tab.isPrivate ? tokens.privateAccent : tokens.accent,
-                                onSelect: {
-                                    browserStore.switchToTab(id: tab.id)
-                                    activeWorkspaceTab = .browser
-                                },
-                                onClose: {
-                                    browserStore.closeTab(id: tab.id)
-                                },
-                                onNewTab: {
-                                    browserStore.openNewTab(isPrivate: activeSession.isPrivate, activate: true)
-                                    activeWorkspaceTab = .browser
-                                },
-                                onDuplicate: {
-                                    browserStore.duplicateTab(id: tab.id)
-                                    activeWorkspaceTab = .browser
-                                },
-                                onCloseOthers: {
-                                    browserStore.closeOtherTabs(keeping: tab.id)
-                                }
-                            )
-                            .id(tab.id)
-                        }
-
-                        Button {
-                            browserStore.openNewTab(isPrivate: activeSession.isPrivate, activate: true)
-                            activeWorkspaceTab = .browser
-                        } label: {
-                            Image(systemName: "plus")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 28, height: 28)
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(MacTopBarIconButtonStyle())
-                        .accessibilityLabel(L("New Tab"))
-                        .help(L("New Tab (⌘T)"))
+            // Responsive tab strip: rendered directly without UIScrollView when all tabs fit
+            // (zero gesture interference), and wrapped in a trackpad-scrollable container only
+            // when tabs exceed `minTabWidth`.
+            if geom.needsScroll {
+                ScrollViewReader { scrollProxy in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        tabPillsRow(tabWidth: geom.tabWidth)
                     }
-                    .padding(.vertical, 2)
-                    .fixedSize(horizontal: false, vertical: true)
-                }
-                .frame(height: 30)
-                .onChange(of: activeSession.id) { _, newID in
-                    withAnimation(.easeOut(duration: 0.18)) {
-                        scrollProxy.scrollTo(newID, anchor: .center)
+                    .scrollDisabled(effectiveDraggingTabID != nil)
+                    .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+                    .frame(width: geom.visibleTabsWidth, height: 30, alignment: .leading)
+                    .onChange(of: activeSession.id) { _, newID in
+                        guard effectiveDraggingTabID == nil else { return }
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            scrollProxy.scrollTo(newID, anchor: .center)
+                        }
                     }
                 }
+            } else {
+                tabPillsRow(tabWidth: geom.tabWidth)
+                    .frame(width: geom.visibleTabsWidth, height: 30, alignment: .leading)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
 
-            // Pinned cleanly at the far right edge of the titlebar.
+            // Always-accessible `+` button pinned immediately after the tab strip.
             Button {
-                onOpenTabOverview()
+                browserStore.openNewTab(isPrivate: activeSession.isPrivate, activate: true)
+                model.onSelectWorkspaceTab(.browser)
             } label: {
-                Image(systemName: "square.grid.2x2")
-                    .font(.system(size: 13, weight: .medium))
+                Image(systemName: "plus")
+                    .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(.secondary)
-                    .frame(width: 28, height: 28)
+                    .frame(width: plusButtonWidth, height: 28)
                     .contentShape(Circle())
             }
             .buttonStyle(MacTopBarIconButtonStyle())
-            .accessibilityLabel(L("Tabs"))
-            .help(L("Tab Overview (⇧⌘\\)"))
+            .accessibilityLabel(L("New Tab"))
+            .help(L("New Tab (⌘T)"))
         }
-        // Under Optimize for Mac (1.0x native scale), AppKit aligns the first NSToolbar item cleanly past the traffic lights.
-        .padding(.leading, 8)
-        .padding(.trailing, 6)
-        .frame(maxWidth: .infinity, minHeight: 30, maxHeight: 30)
+        .padding(.leading, 6)
+        .padding(.trailing, 4)
+        .frame(width: geom.desiredStripWidth, height: 30, alignment: .leading)
+        .tint(tokens.accent)
+        .environment(\.dysprosiumTokens, tokens)
+        .environment(\.locale, model.locale)
+        .preferredColorScheme(model.colorScheme)
+        .onAppear {
+            model.onDesiredTabStripWidthChanged?(geom.desiredStripWidth)
+        }
+        .onChange(of: geom.desiredStripWidth) { _, newWidth in
+            model.onDesiredTabStripWidthChanged?(newWidth)
+        }
+        .onChange(of: scopedTabs.map(\.id)) { _, validIDs in
+            let validSet = Set(validIDs)
+            if validIDs.count <= 1 || (draggingTabID.map { !validSet.contains($0) } ?? false) {
+                resetTabDragState(animated: false)
+            }
+        }
+        .onChange(of: activeDragGestureTabID) { _, activeID in
+            if activeID == nil && draggingTabID != nil {
+                resetTabDragState(animated: true)
+            }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active {
+                resetTabDragState(animated: false)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+            resetTabDragState(animated: false)
+        }
+        .onDisappear {
+            resetTabDragState(animated: false)
+        }
+    }
+}
+
+private struct MacTitlebarOverviewButtonContent: View {
+    @Bindable var model: MacTitlebarHostModel
+
+    var body: some View {
+        Button {
+            model.onOpenTabOverview()
+        } label: {
+            Image(systemName: "square.grid.2x2")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 28, height: 28)
+                .contentShape(Circle())
+        }
+        .buttonStyle(MacTopBarIconButtonStyle())
+        .accessibilityLabel(L("Tabs"))
+        .help(L("Tab Overview (⇧⌘\\)"))
+        .frame(width: 30, height: 30)
+        .tint(model.tokens.accent)
+        .environment(\.dysprosiumTokens, model.tokens)
+        .environment(\.locale, model.locale)
+        .preferredColorScheme(model.colorScheme)
     }
 }
 
@@ -497,37 +786,71 @@ struct MacTitlebarTabStripBridge: UIViewRepresentable {
 
     func updateUIView(_ uiView: WindowAttachObserverView, context: Context) {
         bindAttachHandler(on: uiView, coordinator: context.coordinator)
-        let stripView = makeTabStripSwiftUIView()
-        let measuredWindowWidth = uiView.window.flatMap { $0.bounds.width > 100 ? $0.bounds.width : nil }
-        context.coordinator.update(
-            tabStripView: stripView,
-            windowWidth: measuredWindowWidth ?? 720,
-            interfaceStyle: interfaceStyle
+        let measuredWindowWidth = uiView.window.flatMap { $0.bounds.width > 100 ? $0.bounds.width : nil } ?? 720
+        let model = context.coordinator.ensureHostModel(
+            browserStore: browserStore,
+            activeTab: activeTab,
+            tokens: tokens,
+            locale: locale,
+            colorScheme: colorScheme,
+            windowWidth: measuredWindowWidth,
+            onSelectWorkspaceTab: { newTab in
+                if activeTab != newTab {
+                    activeTab = newTab
+                }
+            },
+            onOpenTabOverview: onOpenTabOverview,
+            onNewProfile: onNewProfile,
+            onManageProfiles: onManageProfiles
         )
+        context.coordinator.update(windowWidth: measuredWindowWidth, interfaceStyle: interfaceStyle)
         if let window = uiView.window {
             context.coordinator.attachIfNeeded(
                 to: window,
-                tabStripView: stripView,
-                windowWidth: measuredWindowWidth ?? 720,
+                hostModel: model,
+                windowWidth: measuredWindowWidth,
                 interfaceStyle: interfaceStyle
             )
-            context.coordinator.applyWindowSizeRestrictions(for: window)
-            context.coordinator.applyWindowAppearance(interfaceStyle, to: window)
         }
     }
 
     private func bindAttachHandler(on view: WindowAttachObserverView, coordinator: Coordinator) {
-        let stripView = makeTabStripSwiftUIView()
         let style = interfaceStyle
         let onAttachScene = onWindowSceneAttached
+        let store = browserStore
+        let currentTab = activeTab
+        let currentTokens = tokens
+        let currentLocale = locale
+        let currentScheme = colorScheme
+        let openOverview = onOpenTabOverview
+        let newProfile = onNewProfile
+        let manageProfiles = onManageProfiles
+        let selectTab: (RootWorkspaceView.WorkspaceTab) -> Void = { newTab in
+            if activeTab != newTab {
+                activeTab = newTab
+            }
+        }
         view.onAttach = { [weak coordinator] window in
+            guard let coordinator else { return }
             if let scene = window.windowScene {
                 onAttachScene(ObjectIdentifier(scene))
             }
             let measuredWidth = window.bounds.width > 100 ? window.bounds.width : 720
-            coordinator?.attachIfNeeded(
+            let model = coordinator.ensureHostModel(
+                browserStore: store,
+                activeTab: currentTab,
+                tokens: currentTokens,
+                locale: currentLocale,
+                colorScheme: currentScheme,
+                windowWidth: measuredWidth,
+                onSelectWorkspaceTab: selectTab,
+                onOpenTabOverview: openOverview,
+                onNewProfile: newProfile,
+                onManageProfiles: manageProfiles
+            )
+            coordinator.attachIfNeeded(
                 to: window,
-                tabStripView: stripView,
+                hostModel: model,
                 windowWidth: measuredWidth,
                 interfaceStyle: style
             )
@@ -535,22 +858,6 @@ struct MacTitlebarTabStripBridge: UIViewRepresentable {
         view.onWindowWidthChanged = { [weak coordinator] width in
             coordinator?.updatePreferredWidth(forWindowWidth: width)
         }
-    }
-
-    private func makeTabStripSwiftUIView() -> AnyView {
-        AnyView(
-            MacTitlebarTabStripContent(
-                browserStore: browserStore,
-                activeWorkspaceTab: $activeTab,
-                onOpenTabOverview: onOpenTabOverview,
-                onNewProfile: onNewProfile,
-                onManageProfiles: onManageProfiles
-            )
-            .tint(tokens.accent)
-            .environment(\.dysprosiumTokens, tokens)
-            .environment(\.locale, locale)
-            .preferredColorScheme(colorScheme)
-        )
     }
 
     final class WindowAttachObserverView: UIView {
@@ -586,17 +893,16 @@ struct MacTitlebarTabStripBridge: UIViewRepresentable {
         }
     }
 
-    /// Full-width `UIView` wrapper for `NSUIViewToolbarItem`:
-    /// - Sets horizontal hugging & compression resistance to `1` on BOTH self and the hosted
-    ///   `UIHostingController.view` (whose default hugging is `250`).
-    /// - Uses priority `249` (`> 1`, `< 250` AppKit toolbar overflow threshold, `< 500` window resize)
-    ///   for the dynamic full-width constraint so the tab strip stretches all the way to the right edge
-    ///   of the titlebar AND compresses smoothly on narrow windows without ever being evicted to overflow.
+    /// Tightly fitted `UIView` wrapper for `NSUIViewToolbarItem`:
+    /// - Sizes to the exact tab strip width (capped below window width so `NSToolbar`'s native
+    ///   `.flexibleSpace` always preserves genuine AppKit titlebar window-dragging and double-click zoom).
+    /// - Disables `UIScrollView.panGestureRecognizer` on descendant horizontal scroll views so left-mouse
+    ///   drags on tab pills always trigger tab reordering while trackpad/wheel scrolling stays intact.
     final class ToolbarTabStripHostView: UIView {
         let hostingController: UIHostingController<AnyView>
         private var dynamicWidthConstraint: NSLayoutConstraint?
 
-        init(rootView: AnyView, initialWindowWidth: CGFloat) {
+        init(rootView: AnyView, initialWidth: CGFloat) {
             let hc = UIHostingController(rootView: rootView)
             hc.view.backgroundColor = .clear
             hc.view.translatesAutoresizingMaskIntoConstraints = false
@@ -605,7 +911,7 @@ struct MacTitlebarTabStripBridge: UIViewRepresentable {
             self.hostingController = hc
             super.init(frame: .zero)
 
-            let initialTarget = max(180, initialWindowWidth - 108)
+            let initialTarget = max(140, initialWidth)
 
             backgroundColor = .clear
             translatesAutoresizingMaskIntoConstraints = false
@@ -624,7 +930,7 @@ struct MacTitlebarTabStripBridge: UIViewRepresentable {
                 hc.view.topAnchor.constraint(equalTo: topAnchor),
                 hc.view.bottomAnchor.constraint(equalTo: bottomAnchor),
                 heightAnchor.constraint(equalToConstant: 30),
-                widthAnchor.constraint(greaterThanOrEqualToConstant: 180),
+                widthAnchor.constraint(greaterThanOrEqualToConstant: 140),
                 dynamicWidth
             ])
         }
@@ -634,33 +940,135 @@ struct MacTitlebarTabStripBridge: UIViewRepresentable {
             fatalError("init(coder:) has not been implemented")
         }
 
-        func updatePreferredWidth(forWindowWidth windowWidth: CGFloat) {
-            guard windowWidth > 100, let dynamicWidthConstraint else { return }
-            let target = max(180, windowWidth - 108)
-            if abs(dynamicWidthConstraint.constant - target) > 1 {
-                dynamicWidthConstraint.constant = target
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            Self.disableMousePanOnScrollViews(in: hostingController.view)
+        }
+
+        private static func disableMousePanOnScrollViews(in view: UIView) {
+            if let scrollView = view as? UIScrollView {
+                if scrollView.panGestureRecognizer.isEnabled {
+                    scrollView.panGestureRecognizer.isEnabled = false
+                }
+            }
+            for sub in view.subviews {
+                disableMousePanOnScrollViews(in: sub)
+            }
+        }
+
+        func updateTargetWidth(_ width: CGFloat) {
+            guard width >= 140, let dynamicWidthConstraint else { return }
+            if abs(dynamicWidthConstraint.constant - width) > 1 {
+                dynamicWidthConstraint.constant = width
+                invalidateIntrinsicContentSize()
                 setNeedsLayout()
             }
         }
 
         override var intrinsicContentSize: CGSize {
-            CGSize(width: UIView.noIntrinsicMetric, height: 30)
+            CGSize(width: dynamicWidthConstraint?.constant ?? UIView.noIntrinsicMetric, height: 30)
+        }
+    }
+
+    /// Fixed-size `UIView` wrapper for the trailing Tab Overview `NSUIViewToolbarItem`.
+    final class ToolbarFixedButtonHostView: UIView {
+        let hostingController: UIHostingController<AnyView>
+
+        init(rootView: AnyView, width: CGFloat = 30, height: CGFloat = 30) {
+            let hc = UIHostingController(rootView: rootView)
+            hc.view.backgroundColor = .clear
+            hc.view.translatesAutoresizingMaskIntoConstraints = false
+            self.hostingController = hc
+            super.init(frame: CGRect(x: 0, y: 0, width: width, height: height))
+
+            backgroundColor = .clear
+            translatesAutoresizingMaskIntoConstraints = false
+            addSubview(hc.view)
+
+            NSLayoutConstraint.activate([
+                hc.view.leadingAnchor.constraint(equalTo: leadingAnchor),
+                hc.view.trailingAnchor.constraint(equalTo: trailingAnchor),
+                hc.view.topAnchor.constraint(equalTo: topAnchor),
+                hc.view.bottomAnchor.constraint(equalTo: bottomAnchor),
+                widthAnchor.constraint(equalToConstant: width),
+                heightAnchor.constraint(equalToConstant: height)
+            ])
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        override var intrinsicContentSize: CGSize {
+            CGSize(width: 30, height: 30)
         }
     }
 
     @MainActor
     final class Coordinator: NSObject, NSToolbarDelegate {
-        private nonisolated static let toolbarID = NSToolbar.Identifier("com.appautomaton.dysprosium.mac.titlebar-tabs-full")
-        private nonisolated static let tabStripItemID = NSToolbarItem.Identifier("com.appautomaton.dysprosium.mac.tab-strip")
+        private nonisolated static let toolbarID = NSToolbar.Identifier("com.appautomaton.dysprosium.mac.titlebar-tabs-v2")
+        nonisolated static let tabStripItemID = NSToolbarItem.Identifier("com.appautomaton.dysprosium.mac.tab-strip")
+        nonisolated static let tabOverviewItemID = NSToolbarItem.Identifier("com.appautomaton.dysprosium.mac.tab-overview")
 
         private weak var configuredScene: UIWindowScene?
         private var toolbar: NSToolbar?
+        private var hostModel: MacTitlebarHostModel?
         private var tabStripHostView: ToolbarTabStripHostView?
+        private var overviewButtonHostView: ToolbarFixedButtonHostView?
         private var windowBoundsObservation: NSKeyValueObservation?
+        private var lastDesiredStripWidth: CGFloat = 240
+
+        func ensureHostModel(
+            browserStore: CleanroomBrowserStore,
+            activeTab: RootWorkspaceView.WorkspaceTab,
+            tokens: DysprosiumTokens,
+            locale: Locale,
+            colorScheme: ColorScheme?,
+            windowWidth: CGFloat,
+            onSelectWorkspaceTab: @escaping (RootWorkspaceView.WorkspaceTab) -> Void,
+            onOpenTabOverview: @escaping () -> Void,
+            onNewProfile: @escaping () -> Void,
+            onManageProfiles: @escaping () -> Void
+        ) -> MacTitlebarHostModel {
+            let maxStrip = MacTitlebarHostModel.maxStripWidth(forWindowWidth: windowWidth)
+            if let existing = hostModel, existing.browserStore === browserStore {
+                if existing.activeWorkspaceTab != activeTab { existing.activeWorkspaceTab = activeTab }
+                if existing.tokens.preset != tokens.preset { existing.tokens = tokens }
+                if existing.locale != locale { existing.locale = locale }
+                if existing.colorScheme != colorScheme { existing.colorScheme = colorScheme }
+                if abs(existing.maxTabStripWidth - maxStrip) > 1 { existing.maxTabStripWidth = maxStrip }
+                existing.onSelectWorkspaceTab = onSelectWorkspaceTab
+                existing.onOpenTabOverview = onOpenTabOverview
+                existing.onNewProfile = onNewProfile
+                existing.onManageProfiles = onManageProfiles
+                return existing
+            }
+            let created = MacTitlebarHostModel(
+                browserStore: browserStore,
+                activeWorkspaceTab: activeTab,
+                tokens: tokens,
+                locale: locale,
+                colorScheme: colorScheme,
+                maxTabStripWidth: maxStrip,
+                onSelectWorkspaceTab: onSelectWorkspaceTab,
+                onOpenTabOverview: onOpenTabOverview,
+                onNewProfile: onNewProfile,
+                onManageProfiles: onManageProfiles
+            )
+            created.onDesiredTabStripWidthChanged = { [weak self] desiredWidth in
+                guard let self else { return }
+                self.lastDesiredStripWidth = desiredWidth
+                let clamped = min(desiredWidth, self.hostModel?.maxTabStripWidth ?? desiredWidth)
+                self.tabStripHostView?.updateTargetWidth(clamped)
+            }
+            self.hostModel = created
+            return created
+        }
 
         func attachIfNeeded(
             to window: UIWindow,
-            tabStripView: AnyView,
+            hostModel: MacTitlebarHostModel,
             windowWidth: CGFloat,
             interfaceStyle: UIUserInterfaceStyle
         ) {
@@ -669,27 +1077,37 @@ struct MacTitlebarTabStripBridge: UIViewRepresentable {
             applyWindowAppearance(interfaceStyle, to: window)
 
             if configuredScene === scene, scene.titlebar?.toolbar === toolbar {
-                update(
-                    tabStripView: tabStripView,
-                    windowWidth: windowWidth,
-                    interfaceStyle: interfaceStyle
-                )
+                update(windowWidth: windowWidth, interfaceStyle: interfaceStyle)
                 return
             }
 
+            let maxStrip = MacTitlebarHostModel.maxStripWidth(forWindowWidth: windowWidth)
+            hostModel.maxTabStripWidth = maxStrip
+            hostModel.onDesiredTabStripWidthChanged = { [weak self] desiredWidth in
+                guard let self else { return }
+                self.lastDesiredStripWidth = desiredWidth
+                let clamped = min(desiredWidth, self.hostModel?.maxTabStripWidth ?? desiredWidth)
+                self.tabStripHostView?.updateTargetWidth(clamped)
+            }
+            self.hostModel = hostModel
+
             let stripHost = tabStripHostView ?? ToolbarTabStripHostView(
-                rootView: tabStripView,
-                initialWindowWidth: windowWidth
+                rootView: AnyView(MacTitlebarTabStripContent(model: hostModel)),
+                initialWidth: min(lastDesiredStripWidth, maxStrip)
             )
-            stripHost.hostingController.rootView = tabStripView
             stripHost.overrideUserInterfaceStyle = interfaceStyle
-            stripHost.updatePreferredWidth(forWindowWidth: windowWidth)
             self.tabStripHostView = stripHost
 
+            let overviewHost = overviewButtonHostView ?? ToolbarFixedButtonHostView(
+                rootView: AnyView(MacTitlebarOverviewButtonContent(model: hostModel))
+            )
+            overviewHost.overrideUserInterfaceStyle = interfaceStyle
+            self.overviewButtonHostView = overviewHost
+
             windowBoundsObservation?.invalidate()
-            windowBoundsObservation = window.observe(\.bounds, options: [.new]) { [weak stripHost] win, _ in
-                Task { @MainActor in
-                    stripHost?.updatePreferredWidth(forWindowWidth: win.bounds.width)
+            windowBoundsObservation = window.observe(\.bounds, options: [.new]) { [weak self] win, _ in
+                Task { @MainActor [weak self] in
+                    self?.updatePreferredWidth(forWindowWidth: win.bounds.width)
                 }
             }
 
@@ -710,17 +1128,21 @@ struct MacTitlebarTabStripBridge: UIViewRepresentable {
         }
 
         func update(
-            tabStripView: AnyView,
             windowWidth: CGFloat,
             interfaceStyle: UIUserInterfaceStyle
         ) {
-            tabStripHostView?.hostingController.rootView = tabStripView
             tabStripHostView?.overrideUserInterfaceStyle = interfaceStyle
-            tabStripHostView?.updatePreferredWidth(forWindowWidth: windowWidth)
+            overviewButtonHostView?.overrideUserInterfaceStyle = interfaceStyle
+            updatePreferredWidth(forWindowWidth: windowWidth)
         }
 
         func updatePreferredWidth(forWindowWidth windowWidth: CGFloat) {
-            tabStripHostView?.updatePreferredWidth(forWindowWidth: windowWidth)
+            guard windowWidth > 100 else { return }
+            let maxStrip = MacTitlebarHostModel.maxStripWidth(forWindowWidth: windowWidth)
+            if let hostModel, abs(hostModel.maxTabStripWidth - maxStrip) > 1 {
+                hostModel.maxTabStripWidth = maxStrip
+            }
+            tabStripHostView?.updateTargetWidth(min(lastDesiredStripWidth, maxStrip))
         }
 
         func applyWindowAppearance(_ style: UIUserInterfaceStyle, to window: UIWindow) {
@@ -750,11 +1172,11 @@ struct MacTitlebarTabStripBridge: UIViewRepresentable {
         }
 
         nonisolated func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-            [Self.tabStripItemID]
+            [Self.tabStripItemID, .flexibleSpace, Self.tabOverviewItemID]
         }
 
         nonisolated func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-            [Self.tabStripItemID]
+            [Self.tabStripItemID, .flexibleSpace, Self.tabOverviewItemID]
         }
 
         nonisolated func toolbar(
@@ -762,14 +1184,25 @@ struct MacTitlebarTabStripBridge: UIViewRepresentable {
             itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier,
             willBeInsertedIntoToolbar flag: Bool
         ) -> NSToolbarItem? {
-            guard itemIdentifier == Self.tabStripItemID else { return nil }
-            return MainActor.assumeIsolated {
-                guard let tabStripHostView else { return nil }
-                let item = NSUIViewToolbarItem(itemIdentifier: itemIdentifier, uiView: tabStripHostView)
-                item.isBordered = false
-                item.visibilityPriority = .high
-                return item
+            if itemIdentifier == Self.tabStripItemID {
+                return MainActor.assumeIsolated {
+                    guard let tabStripHostView else { return nil }
+                    let item = NSUIViewToolbarItem(itemIdentifier: itemIdentifier, uiView: tabStripHostView)
+                    item.isBordered = false
+                    item.visibilityPriority = .high
+                    return item
+                }
             }
+            if itemIdentifier == Self.tabOverviewItemID {
+                return MainActor.assumeIsolated {
+                    guard let overviewButtonHostView else { return nil }
+                    let item = NSUIViewToolbarItem(itemIdentifier: itemIdentifier, uiView: overviewButtonHostView)
+                    item.isBordered = false
+                    item.visibilityPriority = .high
+                    return item
+                }
+            }
+            return nil
         }
     }
 }
@@ -778,17 +1211,35 @@ struct MacTitlebarTabStripBridge: UIViewRepresentable {
 
 private struct MacDesktopTabPill: View {
     let tab: CleanroomWebKitSession
+    let pillWidth: CGFloat
     let isSelected: Bool
-    let canClose: Bool
+    let isActiveTab: Bool
+    let tabCount: Int
+    let canCloseOthers: Bool
     let accent: Color
 
     let onSelect: () -> Void
     let onClose: () -> Void
     let onNewTab: () -> Void
     let onDuplicate: () -> Void
+    let onTogglePin: () -> Void
+    let onSleep: () -> Void
+    let onWake: () -> Void
     let onCloseOthers: () -> Void
 
     @State private var isHovered: Bool = false
+
+    private var canClose: Bool {
+        tabCount > 1 || !tab.currentURLString.isEmpty || tab.activePDF != nil || tab.isPrivate
+    }
+
+    private var isSleeping: Bool {
+        !isActiveTab && tab.lifecycleState.isSleeping
+    }
+
+    private var canSleep: Bool {
+        !isActiveTab && tab.canBePutToSleep
+    }
 
     private var tabTitle: String {
         if let pdf = tab.activePDF {
@@ -806,13 +1257,25 @@ private struct MacDesktopTabPill: View {
     }
 
     var body: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 5) {
+            if tab.isPinned {
+                Image(systemName: "pin.fill")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(isSelected ? accent : .secondary)
+                    .rotationEffect(.degrees(35))
+            }
+
             tabLeadingIcon
                 .frame(width: 15, height: 15)
+                .opacity(isSleeping ? 0.45 : 1.0)
 
             Text(tabTitle)
                 .font(.system(size: 12.5, weight: isSelected ? .semibold : .regular))
-                .foregroundStyle(isSelected ? Color.primary : Color.secondary)
+                .foregroundStyle(
+                    isSelected
+                        ? Color.primary
+                        : (isSleeping ? Color.secondary.opacity(0.72) : Color.secondary)
+                )
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -832,27 +1295,36 @@ private struct MacDesktopTabPill: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(L("Close Tab"))
+            } else if isSleeping {
+                Image(systemName: "moon.zzz.fill")
+                    .font(.system(size: 8.5, weight: .medium))
+                    .foregroundStyle(Color.secondary.opacity(0.65))
+                    .accessibilityLabel(L("Sleeping"))
             }
         }
         .padding(.leading, 9)
         .padding(.trailing, 6)
-        .frame(minWidth: 112, idealWidth: 168, maxWidth: 210, minHeight: 26, maxHeight: 26)
+        .frame(width: pillWidth, height: 26)
         .background {
             Capsule(style: .continuous)
                 .fill(
                     isSelected
                         ? Color(.systemBackground)
-                        : (isHovered ? Color.primary.opacity(0.08) : Color.primary.opacity(0.04))
+                        : (isHovered ? Color.primary.opacity(0.08) : Color.primary.opacity(isSleeping ? 0.025 : 0.04))
                 )
         }
         .overlay {
             if isSelected {
                 Capsule(style: .continuous)
                     .strokeBorder(Color(.separator).opacity(0.55), lineWidth: 0.5)
+            } else if tab.isPinned {
+                Capsule(style: .continuous)
+                    .strokeBorder(accent.opacity(0.28), lineWidth: 0.5)
             }
         }
         .shadow(color: isSelected ? Color.black.opacity(0.08) : .clear, radius: 1.5, y: 0.5)
         .contentShape(Capsule(style: .continuous))
+        .help(isSleeping ? L("Sleeping · Click to restore") : tabTitle)
         .onTapGesture {
             onSelect()
         }
@@ -860,6 +1332,31 @@ private struct MacDesktopTabPill: View {
             isHovered = hovering
         }
         .contextMenu {
+            Button {
+                onTogglePin()
+            } label: {
+                Label(
+                    tab.isPinned ? L("Unpin Tab") : L("Pin Tab"),
+                    systemImage: tab.isPinned ? "pin.slash" : "pin"
+                )
+            }
+
+            if canSleep {
+                Button {
+                    onSleep()
+                } label: {
+                    Label(L("Put Tab to Sleep"), systemImage: "moon.zzz")
+                }
+            } else if isSleeping {
+                Button {
+                    onWake()
+                } label: {
+                    Label(L("Wake Tab"), systemImage: "sun.max")
+                }
+            }
+
+            Divider()
+
             Button {
                 onNewTab()
             } label: {
@@ -872,19 +1369,23 @@ private struct MacDesktopTabPill: View {
                 Label(L("Duplicate Tab"), systemImage: "plus.square.on.square")
             }
 
-            Divider()
+            if canClose || canCloseOthers {
+                Divider()
 
-            if canClose {
-                Button {
-                    onClose()
-                } label: {
-                    Label(L("Close Tab"), systemImage: "xmark")
+                if canClose {
+                    Button {
+                        onClose()
+                    } label: {
+                        Label(L("Close Tab"), systemImage: "xmark")
+                    }
                 }
 
-                Button {
-                    onCloseOthers()
-                } label: {
-                    Label(L("Close Other Tabs"), systemImage: "xmark.circle")
+                if canCloseOthers {
+                    Button {
+                        onCloseOthers()
+                    } label: {
+                        Label(L("Close Other Tabs"), systemImage: "xmark.circle")
+                    }
                 }
             }
         }

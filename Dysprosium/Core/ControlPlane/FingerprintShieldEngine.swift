@@ -378,6 +378,8 @@ public final class FingerprintShieldEngine {
           // Shared across parent & child about:blank iframe realms so cross-realm
           // `window.Function.prototype.toString.call(iframe.contentWindow.fn)` always returns `[native code]`.
           const nativeStrings = new WeakMap();
+          // Shared across realms so Proxy-free TextMetrics.prototype.width farbling stays consistent cross-realm.
+          const textMetricsWidths = new WeakMap();
 
           function extractSiteKey(win) {
             try {
@@ -460,7 +462,7 @@ public final class FingerprintShieldEngine {
               }
             } catch (_) {}
 
-            function wrapMethod(proto, key, makeImpl) {
+            function wrapMethod(proto, key, makeImpl, zeroArg) {
               if (!proto) return null;
               let desc;
               try {
@@ -473,11 +475,17 @@ public final class FingerprintShieldEngine {
               const origStr = origToString.call(orig);
               const impl = makeImpl(orig);
               // Concise object method syntax guarantees `wrapper.prototype === undefined` (non-constructible)
-              const wrapper = ({
-                [key](...args) {
-                  return impl.apply(this, args);
-                }
-              })[key];
+              const wrapper = zeroArg
+                ? ({
+                    [key]() {
+                      return impl.call(this);
+                    }
+                  })[key]
+                : ({
+                    [key]() {
+                      return impl.apply(this, arguments);
+                    }
+                  })[key];
               try {
                 ObjectRef.defineProperty(wrapper, 'length', {
                   value: orig.length,
@@ -571,6 +579,7 @@ public final class FingerprintShieldEngine {
                       syncTarget(childWin.HTMLCanvasElement && childWin.HTMLCanvasElement.prototype, 'toBlob', false);
                       syncTarget(childWin.CanvasRenderingContext2D && childWin.CanvasRenderingContext2D.prototype, 'getImageData', false);
                       syncTarget(childWin.CanvasRenderingContext2D && childWin.CanvasRenderingContext2D.prototype, 'measureText', false);
+                      syncTarget(childWin.TextMetrics && childWin.TextMetrics.prototype, 'width', true);
                       syncTarget(childWin.AudioBuffer && childWin.AudioBuffer.prototype, 'getChannelData', false);
                       syncTarget(childWin.AudioBuffer && childWin.AudioBuffer.prototype, 'copyFromChannel', false);
                       syncTarget(childWin.Element && childWin.Element.prototype, 'getBoundingClientRect', false);
@@ -696,7 +705,7 @@ public final class FingerprintShieldEngine {
                 return imgData;
               });
 
-              // Deterministic Canvas TextMetrics micro-perturbation (defeats FP Pro canvas text-width probes)
+              // Deterministic Proxy-free Canvas TextMetrics micro-perturbation (defeats FP Pro canvas text-width probes)
               const mtShiftCache = new Map();
               function getMeasureTextShift(fontStr) {
                 const key = String(fontStr || 'default');
@@ -709,19 +718,33 @@ public final class FingerprintShieldEngine {
                 return shift;
               }
 
-              wrapMethod(win.CanvasRenderingContext2D.prototype, 'measureText', (orig) => function(...args) {
-                const metrics = orig.apply(this, args);
+              const origTextMetricsWidthGet = (win.TextMetrics && win.TextMetrics.prototype)
+                ? wrapGetter(win.TextMetrics.prototype, 'width', (origGet) => function() {
+                    const adjusted = textMetricsWidths.get(this);
+                    if (adjusted !== undefined) return adjusted;
+                    return origGet.call(this);
+                  })
+                : null;
+
+              wrapMethod(win.CanvasRenderingContext2D.prototype, 'measureText', (orig) => function() {
+                const metrics = orig.apply(this, arguments);
                 try {
-                  if (metrics && typeof metrics.width === 'number' && metrics.width > 0) {
-                    const shift = getMeasureTextShift(this && this.font);
-                    const adjustedWidth = Math.max(0.01, metrics.width + shift);
-                    return new win.Proxy(metrics, {
-                      get(target, prop) {
-                        if (prop === 'width') return adjustedWidth;
-                        const val = win.Reflect.get(target, prop, target);
-                        return typeof val === 'function' ? val.bind(target) : val;
+                  if (metrics) {
+                    const rawWidth = origTextMetricsWidthGet ? origTextMetricsWidthGet.call(metrics) : metrics.width;
+                    if (typeof rawWidth === 'number' && rawWidth > 0) {
+                      const shift = getMeasureTextShift(this && this.font);
+                      const adjustedWidth = Math.max(0.01, rawWidth + shift);
+                      if (origTextMetricsWidthGet) {
+                        textMetricsWidths.set(metrics, adjustedWidth);
+                      } else {
+                        ObjectRef.defineProperty(metrics, 'width', {
+                          value: adjustedWidth,
+                          writable: false,
+                          enumerable: true,
+                          configurable: true
+                        });
                       }
-                    });
+                    }
                   }
                 } catch (_) {}
                 return metrics;
@@ -758,7 +781,7 @@ public final class FingerprintShieldEngine {
                 try {
                   const chCount = buf.numberOfChannels | 0;
                   const len = buf.length | 0;
-                  if (chCount <= 0 || len <= 0) return;
+                  if (chCount <= 0 || len <= 0 || len > 262144) return;
                   const rand = makePRNG(siteKey + '|audio|' + len + '|' + (buf.sampleRate | 0));
                   const gain = 1.0 + ((rand() - 0.5) * 8e-7);
                   for (let c = 0; c < chCount; c++) {
@@ -805,18 +828,21 @@ public final class FingerprintShieldEngine {
 
             if (win.Element && win.Element.prototype && win.DOMRect) {
               const isProbeIframe = (win !== win.top) && (!win.location || win.location.protocol === 'about:' || win.location.protocol === 'srcdoc:');
-              wrapMethod(win.Element.prototype, 'getBoundingClientRect', (orig) => function(...args) {
-                const rect = orig.apply(this, args);
+              wrapMethod(win.Element.prototype, 'getBoundingClientRect', (orig) => function() {
+                const rect = orig.call(this);
                 try {
                   if (!rect || rect.width <= 0 || rect.height <= 0 || rect.width > 820 || rect.height > 120) return rect;
                   const tag = this.tagName;
                   if (tag !== 'SPAN' && tag !== 'FONT' && !(isProbeIframe && (tag === 'DIV' || tag === 'P' || tag === 'LABEL'))) {
                     return rect;
                   }
-                  const st = this.style;
+                  const hasInlineStyle = typeof this.hasAttribute === 'function' && this.hasAttribute('style');
+                  if (!hasInlineStyle && !isProbeIframe) return rect;
+                  const st = hasInlineStyle ? this.style : null;
                   const inlineFont = st && (st.fontFamily || st.font || st.fontSize);
-                  // Fast-path skip regular page layout elements so normal SPA hydration incurs 0 getComputedStyle() flushes
-                  // and 0 textContent copies; font fingerprinters always set inline font styles or run in about:blank iframes.
+                  // Fast-path skip regular page layout elements so normal SPA hydration incurs 0 getComputedStyle() flushes,
+                  // 0 lazy CSSStyleDeclaration allocations on unstyled spans, and 0 textContent copies; font fingerprinters
+                  // always set inline font styles or run in about:blank iframes.
                   if (!inlineFont && !isProbeIframe) return rect;
                   if (this.childElementCount > 0) return rect;
                   const text = this.textContent;
@@ -829,7 +855,7 @@ public final class FingerprintShieldEngine {
                   return new win.DOMRect(rect.x, rect.y, newW, rect.height);
                 } catch (_) {}
                 return rect;
-              });
+              }, true);
             }
 
             // 7. Coherent Mainstream Apple Screen Class Rotation (memoized O(1), strictly preserves innerWidth <= screen.width)

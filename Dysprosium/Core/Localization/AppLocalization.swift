@@ -56,7 +56,18 @@ public enum AppLanguage: String, CaseIterable, Identifiable, Codable, Sendable {
 /// - Background actors, models, and error types resolve against the lock-protected active locale
 ///   with zero MainActor hops and full Swift 6 concurrency safety.
 public enum AppLocalization {
-    private static let localeLock = OSAllocatedUnfairLock<Locale>(initialState: initialPersistedLocale())
+    private struct BundleBox: @unchecked Sendable {
+        let bundle: Bundle
+    }
+
+    private struct LocalizationState: Sendable {
+        var locale: Locale
+        var resolvedBundles: [String: BundleBox] = [:]
+    }
+
+    private static let localeLock = OSAllocatedUnfairLock<LocalizationState>(
+        initialState: LocalizationState(locale: initialPersistedLocale())
+    )
 
     private static func initialPersistedLocale() -> Locale {
         #if DEBUG
@@ -88,11 +99,11 @@ public enum AppLocalization {
 
     /// The currently active `Locale` for string resolution, date formatting, and number formatting.
     public static var currentLocale: Locale {
-        localeLock.withLock { $0 }
+        localeLock.withLock { $0.locale }
     }
 
     fileprivate static func setActiveLocale(_ locale: Locale) {
-        localeLock.withLock { $0 = locale }
+        localeLock.withLock { $0.locale = locale }
     }
 
     /// Resolves the exact localization bundle for an explicit locale override (`en` / `zh-Hans`),
@@ -102,6 +113,10 @@ public enum AppLocalization {
         guard !identifier.isEmpty, locale != .autoupdatingCurrent else {
             return baseBundle
         }
+        let cacheKey = "\(baseBundle.bundlePath)|\(identifier)"
+        if let cached = localeLock.withLock({ $0.resolvedBundles[cacheKey] }) {
+            return cached.bundle
+        }
         let candidates: [String]
         if identifier.hasPrefix("zh") {
             candidates = ["zh-Hans", "zh_Hans", "zh"]
@@ -110,13 +125,22 @@ public enum AppLocalization {
         } else {
             candidates = [identifier]
         }
+        var resolved = baseBundle
         for code in candidates {
             if let path = baseBundle.path(forResource: code, ofType: "lproj"),
                let subBundle = Bundle(path: path) {
-                return subBundle
+                resolved = subBundle
+                break
             }
         }
-        return baseBundle
+        let box = BundleBox(bundle: resolved)
+        localeLock.withLock { state in
+            if state.resolvedBundles.count >= 64 {
+                state.resolvedBundles.removeAll(keepingCapacity: true)
+            }
+            state.resolvedBundles[cacheKey] = box
+        }
+        return resolved
     }
 
     /// Resolves a `String.LocalizationValue` (including `%@`, `%lld`, and String Catalog ICU plurals)

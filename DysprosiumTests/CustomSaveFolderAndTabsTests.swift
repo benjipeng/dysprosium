@@ -622,19 +622,21 @@ final class CustomSaveFolderAndTabsTests: XCTestCase {
         let coord = MacTitlebarTabStripBridge.Coordinator()
         let store = CleanroomBrowserStore()
         var tabSelection: RootWorkspaceView.WorkspaceTab = .browser
-        let realStripView = AnyView(
-            MacTitlebarTabStripContent(
-                browserStore: store,
-                activeWorkspaceTab: Binding(get: { tabSelection }, set: { tabSelection = $0 }),
-                onOpenTabOverview: {},
-                onNewProfile: {},
-                onManageProfiles: {}
-            )
-            .environment(\.dysprosiumTokens, DysprosiumThemeStore.shared.tokens)
+        let hostModel = coord.ensureHostModel(
+            browserStore: store,
+            activeTab: tabSelection,
+            tokens: DysprosiumThemeStore.shared.tokens,
+            locale: .current,
+            colorScheme: nil,
+            windowWidth: window.bounds.width,
+            onSelectWorkspaceTab: { tabSelection = $0 },
+            onOpenTabOverview: {},
+            onNewProfile: {},
+            onManageProfiles: {}
         )
         coord.attachIfNeeded(
             to: window,
-            tabStripView: realStripView,
+            hostModel: hostModel,
             windowWidth: window.bounds.width,
             interfaceStyle: .unspecified
         )
@@ -643,32 +645,129 @@ final class CustomSaveFolderAndTabsTests: XCTestCase {
         let toolbar = try XCTUnwrap(scene.titlebar?.toolbar)
         let visibleItems = toolbar.visibleItems ?? []
         let allItems = toolbar.items
-        let uiView = (visibleItems.first as? NSUIViewToolbarItem)?.uiView
-        let itemViewFrame: CGRect = uiView?.frame ?? .zero
-        let hostedFrame: CGRect = uiView?.subviews.first?.frame ?? .zero
+        let tabStripItem = visibleItems.first(where: { $0.itemIdentifier == MacTitlebarTabStripBridge.Coordinator.tabStripItemID }) as? NSUIViewToolbarItem
+        let overviewItem = visibleItems.first(where: { $0.itemIdentifier == MacTitlebarTabStripBridge.Coordinator.tabOverviewItemID }) as? NSUIViewToolbarItem
+        let hasFlexibleSpace = visibleItems.contains(where: { $0.itemIdentifier == .flexibleSpace })
+        let itemViewFrame: CGRect = tabStripItem?.uiView.frame ?? .zero
+        let hostedFrame: CGRect = tabStripItem?.uiView.subviews.first?.frame ?? .zero
 
-        print("MAC_TOOLBAR_DIAG realStrip windowBounds=\(window.bounds) allItems=\(allItems.count) visibleItems=\(visibleItems.count) itemFrame=\(itemViewFrame) hostedFrame=\(hostedFrame) tabCount=\(store.tabs.count)")
-        XCTAssertEqual(visibleItems.count, 1, "Tab strip NSUIViewToolbarItem must remain visible in toolbar (not evicted to overflow!)")
-        XCTAssertGreaterThan(
+        print("MAC_TOOLBAR_DIAG realStrip windowBounds=\(window.bounds) allItems=\(allItems.count) visibleItems=\(visibleItems.count) hasFlex=\(hasFlexibleSpace) itemFrame=\(itemViewFrame) hostedFrame=\(hostedFrame) tabCount=\(store.tabs.count)")
+        XCTAssertEqual(visibleItems.count, 3, "Toolbar must keep [tabStrip, flexibleSpace, tabOverview] visible without overflow")
+        XCTAssertTrue(hasFlexibleSpace, "Titlebar must retain native .flexibleSpace for AppKit window dragging and zoom")
+        XCTAssertNotNil(overviewItem, "Trailing tab overview toolbar item must stay visible")
+        XCTAssertGreaterThanOrEqual(itemViewFrame.width, 140)
+        XCTAssertLessThan(
             itemViewFrame.width,
-            window.bounds.width * 0.70,
-            "Tab strip width (\(itemViewFrame.width)) must span across the titlebar of window width \(window.bounds.width)"
-        )
-        XCTAssertGreaterThan(
-            hostedFrame.width,
-            window.bounds.width * 0.70,
-            "Hosted SwiftUI MacTitlebarTabStripContent width (\(hostedFrame.width)) must fill the entire toolbar item width"
+            window.bounds.width - 140,
+            "Tab strip width (\(itemViewFrame.width)) must stay below window width so native .flexibleSpace window-drag area remains accessible"
         )
         XCTAssertGreaterThanOrEqual(hostedFrame.height, 28)
 
-        // Verify narrow width update (e.g. user resizes window down to 540 pt) keeps item visible & fitted.
-        coord.update(tabStripView: realStripView, windowWidth: 540, interfaceStyle: .unspecified)
+        // Verify narrow width update (e.g. user resizes window down to 540 pt) keeps all items visible without overflow.
+        coord.update(windowWidth: 540, interfaceStyle: .unspecified)
         try await Task.sleep(for: .milliseconds(150))
         let narrowVisible = toolbar.visibleItems ?? []
-        let narrowFrame = (narrowVisible.first as? NSUIViewToolbarItem)?.uiView.frame ?? .zero
+        let narrowFrame = (narrowVisible.first(where: { $0.itemIdentifier == MacTitlebarTabStripBridge.Coordinator.tabStripItemID }) as? NSUIViewToolbarItem)?.uiView.frame ?? .zero
         print("MAC_TOOLBAR_DIAG narrow540 visibleItems=\(narrowVisible.count) narrowFrame=\(narrowFrame)")
-        XCTAssertEqual(narrowVisible.count, 1)
-        XCTAssertGreaterThan(narrowFrame.width, 400)
+        XCTAssertEqual(narrowVisible.count, 3)
+        XCTAssertGreaterThanOrEqual(narrowFrame.width, 140)
+        XCTAssertLessThanOrEqual(narrowFrame.width, 400)
     }
     #endif
+
+    func testAuxiliaryNetworkProfilesBindExplicitProxyAndHonorBypass() throws {
+        let lanCIDR = try XCTUnwrap(SystemProxyBridge.CIDRBlock.parse("192.168.0.0/16"))
+        let descriptor = SystemProxyBridge.ProxyDescriptor(
+            kind: .httpConnect,
+            host: "127.0.0.1",
+            port: 7899,
+            excludedDomains: ["localhost", "127.0.0.1", "local"],
+            excludedCIDRs: [lanCIDR],
+            excludeSimpleHostnames: true
+        )
+        let publicURL = try XCTUnwrap(URL(string: "https://example.com/favicon.ico"))
+        let lanURL = try XCTUnwrap(URL(string: "http://192.168.50.10/style.css"))
+
+        let profiles: [SystemProxyBridge.SessionProfile] = [
+            .siteIcon,
+            .darkReaderStylesheet,
+            .contentBlockerSubscription
+        ]
+
+        for profile in profiles {
+            let proxiedLease = SystemProxyBridge.acquireSessionLease(
+                for: profile,
+                targetURL: publicURL,
+                descriptorOverride: .some(descriptor)
+            )
+            defer { proxiedLease.release() }
+
+            XCTAssertEqual(proxiedLease.descriptor, descriptor, "Profile \(profile) must bind explicit proxy for public URLs")
+            XCTAssertEqual(proxiedLease.session.configuration.proxyConfigurations.count, 1, "Profile \(profile) must configure explicit NW ProxyConfiguration")
+            XCTAssertEqual(proxiedLease.session.configuration.httpShouldSetCookies, false)
+            XCTAssertEqual(proxiedLease.session.configuration.httpCookieAcceptPolicy, .never)
+
+            if profile == .darkReaderStylesheet {
+                XCTAssertNil(proxiedLease.session.configuration.urlCache)
+            }
+            if profile == .siteIcon {
+                let headers = proxiedLease.session.configuration.httpAdditionalHeaders as? [String: String]
+                XCTAssertEqual(headers?["User-Agent"], HLSStreamEngine.iosSafariUserAgent)
+            }
+
+            let bypassLease = SystemProxyBridge.acquireSessionLease(
+                for: profile,
+                targetURL: lanURL,
+                descriptorOverride: .some(descriptor)
+            )
+            defer { bypassLease.release() }
+
+            XCTAssertNil(bypassLease.descriptor, "Profile \(profile) must bypass proxy for excluded RFC1918 URLs")
+            XCTAssertTrue(bypassLease.session.configuration.proxyConfigurations.isEmpty)
+        }
+    }
+
+    @MainActor
+    func testMoveTabReordersWithinScopeAndRejectsCrossScopeMoves() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dysprosium-tab-reorder-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = CleanroomBrowserStore(customStateDirectory: tempDir)
+        let tabA = store.activeSession.id
+        store.openNewTab(isPrivate: false, activate: false)
+        store.openNewTab(isPrivate: false, activate: false)
+
+        let regularIDs = store.activeProfileTabs.map(\.id)
+        XCTAssertEqual(regularIDs.count, 3)
+        let tabB = regularIDs[1]
+        let tabC = regularIDs[2]
+        XCTAssertEqual(store.activeTabID, tabA)
+
+        // Move first tab to third slot: [A, B, C] -> [B, C, A]
+        XCTAssertTrue(store.moveTab(id: tabA, toSlotOf: tabC))
+        XCTAssertEqual(store.activeProfileTabs.map(\.id), [tabB, tabC, tabA])
+        XCTAssertEqual(store.activeTabID, tabA, "Reordering must preserve activeTabID")
+
+        // Move third tab back to first slot: [B, C, A] -> [A, B, C]
+        XCTAssertTrue(store.moveTab(id: tabA, toSlotOf: tabB))
+        XCTAssertEqual(store.activeProfileTabs.map(\.id), [tabA, tabB, tabC])
+
+        // No-op self-move returns false
+        XCTAssertFalse(store.moveTab(id: tabA, toSlotOf: tabA))
+
+        // Private tabs reorder within Private scope and cannot mix with standard tabs
+        store.openNewTab(isPrivate: true, activate: true)
+        store.openNewTab(isPrivate: true, activate: false)
+        let privateIDs = store.privateTabs.map(\.id)
+        XCTAssertEqual(privateIDs.count, 2)
+        let priv1 = privateIDs[0]
+        let priv2 = privateIDs[1]
+
+        XCTAssertFalse(store.moveTab(id: priv1, toSlotOf: tabA), "Cross-scope move between private and standard tabs must be rejected")
+        XCTAssertTrue(store.moveTab(id: priv1, toSlotOf: priv2))
+        XCTAssertEqual(store.privateTabs.map(\.id), [priv2, priv1])
+        XCTAssertEqual(store.activeProfileTabs.map(\.id), [tabA, tabB, tabC])
+    }
 }

@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import ImageIO
+import os
 import SwiftUI
 import UIKit
 
@@ -57,10 +58,24 @@ public final class SiteIconStore {
     private static let maxDiscoveredHostURLs = 256
     nonisolated private static let maxDiskIconCount = 250
     nonisolated private static let maxDiskIconBytes: UInt64 = 12 * 1024 * 1024
+    nonisolated private static let diskWritesPerLRUPass = 20
+
+    /// Write counter + single-flight flag for the `SiteIcons/` LRU sweep, shared by all fetch lanes.
+    /// Starts one write short of a pass so the first icon written each launch trims any prior overflow.
+    private struct DiskLRUThrottle {
+        var pendingWrites: Int
+        var isSweeping: Bool = false
+    }
+
+    nonisolated private static let diskLRUThrottle = OSAllocatedUnfairLock(
+        initialState: DiskLRUThrottle(pendingWrites: diskWritesPerLRUPass - 1)
+    )
 
     private let memoryCache = NSCache<NSString, ResolvedIcon>()
     private var negativeCacheHosts: Set<String> = []
     private var negativeCacheOrder: [String] = []
+    /// Preferred icon URL (or `nil` for origin-only probes) whose fetch put each negative-cached host there.
+    private var negativeCacheFailedIconURL: [String: URL?] = [:]
     private var inFlightTasks: [String: Task<ResolvedIcon?, Never>] = [:]
     private var discoveredIconURLByHost: [String: URL] = [:]
     private var discoveredIconOrder: [String] = []
@@ -68,7 +83,6 @@ public final class SiteIconStore {
     private var perHostEpoch: [String: UInt64] = [:]
 
     private let cacheDirectory: URL
-    private let session: URLSession
     private let fetchGate = IconFetchGate(maxConcurrent: 4)
 
     private init() {
@@ -84,15 +98,6 @@ public final class SiteIconStore {
         rv.isExcludedFromBackup = true
         try? mutableDir.setResourceValues(rv)
         self.cacheDirectory = dir
-
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 6
-        cfg.timeoutIntervalForResource = 10
-        cfg.httpAdditionalHeaders = [
-            "User-Agent": HLSStreamEngine.iosSafariUserAgent,
-            "Accept": "image/avif,image/webp,image/apng,image/png,image/*,*/*;q=0.8"
-        ]
-        self.session = URLSession(configuration: cfg)
     }
 
     nonisolated public static func normalizedHost(for urlString: String) -> String? {
@@ -169,16 +174,19 @@ public final class SiteIconStore {
         memoryCache.removeAllObjects()
         negativeCacheHosts.removeAll()
         negativeCacheOrder.removeAll()
+        negativeCacheFailedIconURL.removeAll()
         discoveredIconURLByHost.removeAll()
         discoveredIconOrder.removeAll()
     }
 
-    private func addToNegativeCache(_ host: String) {
+    private func addToNegativeCache(_ host: String, failedIconURL: URL?) {
+        negativeCacheFailedIconURL[host] = .some(failedIconURL)
         if negativeCacheHosts.insert(host).inserted {
             negativeCacheOrder.append(host)
             while negativeCacheOrder.count > Self.maxNegativeCacheHosts {
                 let evicted = negativeCacheOrder.removeFirst()
                 negativeCacheHosts.remove(evicted)
+                negativeCacheFailedIconURL.removeValue(forKey: evicted)
             }
         }
     }
@@ -187,6 +195,7 @@ public final class SiteIconStore {
         if negativeCacheHosts.remove(host) != nil {
             negativeCacheOrder.removeAll { $0 == host }
         }
+        negativeCacheFailedIconURL.removeValue(forKey: host)
     }
 
     private func setDiscoveredIconURL(_ iconURL: URL, forHost host: String) {
@@ -223,7 +232,6 @@ public final class SiteIconStore {
         guard let originURL = URL(string: candidate) else { return nil }
         let preferred = discoveredIconURLByHost[host]
         let diskFile = diskFileURL(for: host)
-        let urlSession = self.session
         let gate = self.fetchGate
         let startEpoch = self.cacheEpoch
         let startHostEpoch = self.perHostEpoch[host] ?? 0
@@ -258,7 +266,6 @@ public final class SiteIconStore {
                 originURL: originURL,
                 preferredIconURL: preferred,
                 diskFile: diskFile,
-                urlSession: urlSession,
                 gate: gate
             )
 
@@ -275,7 +282,7 @@ public final class SiteIconStore {
                     let cost = Self.estimatedByteCost(fetched.image)
                     self.memoryCache.setObject(fetched, forKey: host as NSString, cost: cost)
                 } else if !Task.isCancelled {
-                    self.addToNegativeCache(host)
+                    self.addToNegativeCache(host, failedIconURL: preferred)
                 }
             }
             return fetched
@@ -294,10 +301,16 @@ public final class SiteIconStore {
         if inFlightTasks[host] != nil {
             return
         }
+        // Same icon URL already failed this session: skip re-probing it on every navigation.
+        // A different discovered URL still clears the negative entry and retries.
+        if negativeCacheHosts.contains(host),
+           let failedURL = negativeCacheFailedIconURL[host],
+           failedURL == iconURL {
+            return
+        }
         removeFromNegativeCache(host)
 
         let diskFile = diskFileURL(for: host)
-        let urlSession = self.session
         let gate = self.fetchGate
         let startEpoch = self.cacheEpoch
         let startHostEpoch = self.perHostEpoch[host] ?? 0
@@ -310,29 +323,33 @@ public final class SiteIconStore {
 
             if let diskLoaded {
                 if let self {
-                    self.inFlightTasks.removeValue(forKey: host)
                     guard self.cacheEpoch == startEpoch,
                           (self.perHostEpoch[host] ?? 0) == startHostEpoch else {
+                        self.inFlightTasks.removeValue(forKey: host)
                         return nil
                     }
                     let cost = Self.estimatedByteCost(diskLoaded.image)
                     self.memoryCache.setObject(diskLoaded, forKey: host as NSString, cost: cost)
+                    if diskLoaded.isHighResolution {
+                        self.inFlightTasks.removeValue(forKey: host)
+                        return diskLoaded
+                    }
+                } else {
+                    return diskLoaded
                 }
-                return diskLoaded
             }
 
             if Task.isCancelled {
                 self?.inFlightTasks.removeValue(forKey: host)
-                return nil
+                return diskLoaded
             }
 
-            // 2. Network fetch only when missing on disk.
+            // 2. Network fetch when missing on disk or when only a low-res favicon is cached.
             let upgraded = await Self.fetchOriginIcon(
                 host: host,
                 originURL: pageURL,
                 preferredIconURL: iconURL,
                 diskFile: diskFile,
-                urlSession: urlSession,
                 gate: gate
             )
 
@@ -348,9 +365,11 @@ public final class SiteIconStore {
                 if let upgraded {
                     let cost = Self.estimatedByteCost(upgraded.image)
                     self.memoryCache.setObject(upgraded, forKey: host as NSString, cost: cost)
+                } else if !Task.isCancelled {
+                    self.addToNegativeCache(host, failedIconURL: iconURL)
                 }
             }
-            return upgraded
+            return upgraded ?? diskLoaded
         }
 
         inFlightTasks[host] = task
@@ -377,6 +396,21 @@ public final class SiteIconStore {
                 try? fm.removeItem(at: file)
             }
         }
+    }
+
+    /// Counts one icon write and runs the `SiteIcons/` LRU sweep on every `diskWritesPerLRUPass`-th
+    /// write, single-flight across lanes, so concurrent fetches never each rescan the whole directory.
+    nonisolated private static func noteDiskWriteAndEnforceLRUIfDue(in directory: URL) {
+        let shouldSweep = diskLRUThrottle.withLock { state -> Bool in
+            state.pendingWrites += 1
+            guard !state.isSweeping, state.pendingWrites >= diskWritesPerLRUPass else { return false }
+            state.pendingWrites = 0
+            state.isSweeping = true
+            return true
+        }
+        guard shouldSweep else { return }
+        enforceDiskLRULimit(in: directory, maxCount: maxDiskIconCount, maxBytes: maxDiskIconBytes)
+        diskLRUThrottle.withLock { $0.isSweeping = false }
     }
 
     nonisolated private static func enforceDiskLRULimit(
@@ -431,7 +465,6 @@ public final class SiteIconStore {
         originURL: URL,
         preferredIconURL: URL?,
         diskFile: URL,
-        urlSession: URLSession,
         gate: IconFetchGate
     ) async -> ResolvedIcon? {
         if Task.isCancelled { return nil }
@@ -463,7 +496,9 @@ public final class SiteIconStore {
             if Task.isCancelled { return nil }
             guard seen.insert(candidate.absoluteString).inserted else { continue }
             do {
-                let (data, response) = try await urlSession.data(from: candidate)
+                let lease = SystemProxyBridge.acquireSessionLease(for: .siteIcon, targetURL: candidate)
+                defer { lease.release() }
+                let (data, response) = try await lease.session.data(from: candidate)
                 guard !Task.isCancelled else { return nil }
                 guard let http = response as? HTTPURLResponse,
                       (200..<300).contains(http.statusCode),
@@ -491,8 +526,9 @@ public final class SiteIconStore {
         if !Task.isCancelled, let bestResolved, let png = bestResolved.image.pngData() {
             let dir = diskFile.deletingLastPathComponent()
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            try? png.write(to: diskFile, options: .atomic)
-            enforceDiskLRULimit(in: dir, maxCount: maxDiskIconCount, maxBytes: maxDiskIconBytes)
+            if (try? png.write(to: diskFile, options: .atomic)) != nil {
+                noteDiskWriteAndEnforceLRUIfDue(in: dir)
+            }
         }
         return Task.isCancelled ? nil : bestResolved
     }
@@ -505,6 +541,8 @@ public final class SiteIconStore {
         data: Data,
         maxPixelSize: Int
     ) -> (ResolvedIcon, CGFloat)? {
+        // Always rasterize here (callers are off-main) via an ImageIO thumbnail with
+        // `ShouldCacheImmediately`, so SwiftUI never lazily decodes PNG/ICO bytes on the main actor.
         if let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
            CGImageSourceGetCount(source) > 0 {
             var nativeSpan: CGFloat = 0
@@ -513,24 +551,30 @@ public final class SiteIconStore {
                 let h = (props[kCGImagePropertyPixelHeight] as? CGFloat) ?? 0
                 nativeSpan = max(w, h)
             }
-            if nativeSpan > CGFloat(maxPixelSize) {
-                let thumbOpts: [CFString: Any] = [
-                    kCGImageSourceCreateThumbnailFromImageAlways: true,
-                    kCGImageSourceShouldCacheImmediately: true,
-                    kCGImageSourceCreateThumbnailWithTransform: true,
-                    kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
-                ]
-                if let cgThumb = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary) {
-                    let img = UIImage(cgImage: cgThumb)
-                    return (ResolvedIcon(image: img, isHighResolution: nativeSpan >= 88), nativeSpan)
-                }
+            let targetPixelSize = nativeSpan > 0
+                ? min(Int(nativeSpan.rounded(.up)), maxPixelSize)
+                : maxPixelSize
+            let thumbOpts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: targetPixelSize
+            ]
+            if let cgThumb = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary) {
+                let span = nativeSpan > 0 ? nativeSpan : CGFloat(max(cgThumb.width, cgThumb.height))
+                // Same 12 px floor the UIKit fallback has always applied to sub-favicon specks.
+                guard span >= 12 else { return nil }
+                let img = UIImage(cgImage: cgThumb)
+                return (ResolvedIcon(image: img, isHighResolution: span >= 88), span)
             }
         }
 
+        // Formats ImageIO cannot thumbnail: decode via UIKit, then force the bitmap off-main.
         guard let fallback = UIImage(data: data) else { return nil }
         let px = max(fallback.size.width * fallback.scale, fallback.size.height * fallback.scale)
         guard px >= 12 else { return nil }
-        return (ResolvedIcon(image: fallback, isHighResolution: px >= 88), px)
+        let prepared = fallback.preparingForDisplay() ?? fallback
+        return (ResolvedIcon(image: prepared, isHighResolution: px >= 88), px)
     }
 
     nonisolated private static func estimatedByteCost(_ image: UIImage) -> Int {
@@ -605,10 +649,17 @@ public struct SiteIconView: View {
         }
         .task(id: hostKey) {
             if let cached = SiteIconStore.shared.cachedIcon(for: urlString) {
-                loadedIcon = cached
+                if loadedIcon !== cached {
+                    loadedIcon = cached
+                }
             } else {
-                loadedIcon = nil
-                loadedIcon = await SiteIconStore.shared.resolveIcon(for: urlString)
+                if loadedIcon != nil {
+                    loadedIcon = nil
+                }
+                let resolved = await SiteIconStore.shared.resolveIcon(for: urlString)
+                // A superseded task (host changed mid-fetch) must not overwrite the new host's icon.
+                guard !Task.isCancelled, loadedIcon !== resolved else { return }
+                loadedIcon = resolved
             }
         }
         .accessibilityHidden(true)

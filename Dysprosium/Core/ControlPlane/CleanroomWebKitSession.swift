@@ -92,10 +92,12 @@ public extension SystemProxyBridge {
 
     /// Idempotently synchronizes `WKWebsiteDataStore.proxyConfigurations` with the OS manual proxy
     /// and registers the data store for live `NWPathMonitor` updates.
+    /// Uses the cached descriptor so WebView creation never blocks `@MainActor` on a loopback probe; a stale
+    /// cache refreshes off-main and re-applies to every tracked store via `syncAllTrackedDataStoresAsync()`.
     @MainActor
     static func sync(dataStore: WKWebsiteDataStore) {
         ensurePathMonitorStarted()
-        let current = currentDescriptor()
+        let current = currentDescriptorNonBlocking()
         let key = ObjectIdentifier(dataStore)
         if let existing = SystemProxyWebKitRegistry.trackedDataStores[key], existing.store != nil {
             apply(descriptor: current, to: dataStore, tracked: existing)
@@ -413,6 +415,66 @@ public struct WebBackForwardItemSummary: Identifiable, Hashable, Sendable {
     }
 }
 
+/// Honest per-page Shield telemetry (updated only on commit, popup block, or >= 500 ms batched deltas).
+public struct PageShieldStats: Equatable, Sendable {
+    public var blockedPopupCount: Int
+    public var appliedScriptletCount: Int
+    public var hiddenCosmeticCount: Int
+    public var blockedResourceCount: Int
+    public var blockedResourceHosts: [String: Int]
+    public var lastBlockedPopupURL: URL?
+
+    public var totalBlockedCount: Int {
+        blockedPopupCount + hiddenCosmeticCount + blockedResourceCount
+    }
+
+    public init(
+        blockedPopupCount: Int = 0,
+        appliedScriptletCount: Int = 0,
+        hiddenCosmeticCount: Int = 0,
+        blockedResourceCount: Int = 0,
+        blockedResourceHosts: [String: Int] = [:],
+        lastBlockedPopupURL: URL? = nil
+    ) {
+        self.blockedPopupCount = blockedPopupCount
+        self.appliedScriptletCount = appliedScriptletCount
+        self.hiddenCosmeticCount = hiddenCosmeticCount
+        self.blockedResourceCount = blockedResourceCount
+        self.blockedResourceHosts = blockedResourceHosts
+        self.lastBlockedPopupURL = lastBlockedPopupURL
+    }
+}
+
+public enum ElementPickerMode: String, Equatable, Sendable {
+    case zapper
+    case picker
+}
+
+public struct ElementPickerState: Equatable, Sendable {
+    public var mode: ElementPickerMode
+    public var selector: String
+    public var matchCount: Int
+    public var canStepParent: Bool
+    public var canStepChild: Bool
+    public var zappedCount: Int
+
+    public init(
+        mode: ElementPickerMode,
+        selector: String = "",
+        matchCount: Int = 0,
+        canStepParent: Bool = false,
+        canStepChild: Bool = false,
+        zappedCount: Int = 0
+    ) {
+        self.mode = mode
+        self.selector = selector
+        self.matchCount = matchCount
+        self.canStepParent = canStepParent
+        self.canStepChild = canStepChild
+        self.zappedCount = zappedCount
+    }
+}
+
 /// Per-tab Cleanroom WebKit session managing `WKWebView` lifecycle, navigation/UI delegates,
 /// per-host Content Shield bypass & subframe scriptlet wiring, and delegating all media discovery,
 /// probing, and manifest capture to `MediaCaptureCoordinator`.
@@ -432,6 +494,9 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
     public private(set) var canGoBack: Bool = false
     public private(set) var canGoForward: Bool = false
     public private(set) var blockedPopupCount: Int = 0
+    public private(set) var pageShieldStats: PageShieldStats = PageShieldStats()
+    public private(set) var activeElementPickerMode: ElementPickerMode? = nil
+    public private(set) var elementPickerState: ElementPickerState? = nil
     public private(set) var isShieldEnabled: Bool = true
     public private(set) var previewSnapshot: UIImage?
     /// Active native `PDFKit` document hosted directly inside this tab (zero forced download).
@@ -505,17 +570,17 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
               scheme == "http" || scheme == "https" else {
             return nil
         }
-        return CleanroomContentBlocker.shared.normalizeBypassHost(candidateURL.host())
+        return contentBlocker.normalizeSiteRuleHost(candidateURL.host())
     }
 
     public var isShieldBypassedForCurrentHost: Bool {
         guard let host = currentBypassableHost else { return false }
         if let rule = siteRuleProvider?(host) {
             if rule.shieldMode == -1 { return true }
-            if rule.shieldMode == 1 { return false }
+            if rule.shieldMode >= 1 { return false }
         }
         if profileID == nil || profileID == BrowserProfile.defaultID {
-            return CleanroomContentBlocker.shared.isHostBypassed(host)
+            return contentBlocker.isHostBypassed(host)
         }
         return false
     }
@@ -552,16 +617,17 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
 
         guard let wv = backingWebView else { return }
         let controller = wv.configuration.userContentController
+        let ruleHost = activeRuleMatchHost ?? host
         let effectiveShield = resolvedEffectiveShield(forHost: host, globalEnabled: isShieldEnabled)
         Task { @MainActor [weak self] in
             guard let self, let liveWV = self.backingWebView else { return }
-            await CleanroomContentBlocker.shared.apply(
+            await self.contentBlocker.apply(
                 enabled: effectiveShield,
                 to: controller,
-                forHost: host,
+                forHost: ruleHost,
                 autoWebPageDarkModeOverride: !nextBypassed && CleanroomBrowserStore.persistedAutoWebPageDarkMode
             )
-            self.recordAppliedBlockerState(forHost: host, shieldEnabled: self.isShieldEnabled)
+            self.recordAppliedBlockerState(forHost: ruleHost, shieldEnabled: self.isShieldEnabled)
             let enableJS = nextBypassed ? "false" : "true"
             let script = "if (typeof window.__dysprosiumSetAutoDark === 'function') { window.__dysprosiumSetAutoDark(\(enableJS)); }"
             _ = try? await liveWV.evaluateJavaScript(script)
@@ -604,6 +670,7 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
         let controller = wv.configuration.userContentController
         let dataStore = wv.configuration.websiteDataStore
         let host = activeNavigationHost
+        let ruleHost = activeRuleMatchHost ?? host
         let effectiveShield = resolvedEffectiveShield(forHost: host, globalEnabled: isShieldEnabled)
         let targetURL = wv.url ?? URL(string: currentURLString)
         let isPrivateTab = isPrivate
@@ -674,15 +741,15 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
             let profile = self.resolvedUserAgentProfile(global: self.effectiveProfileUserAgent)
             liveWV.customUserAgent = FingerprintShieldEngine.persona(forSeed: newSeed, profile: profile).userAgent
             self.lastAppliedUserAgentProfile = profile
-            await CleanroomContentBlocker.shared.apply(
+            await self.contentBlocker.apply(
                 enabled: effectiveShield,
                 to: controller,
-                forHost: host,
+                forHost: ruleHost,
                 includeFingerprintShield: true,
                 fingerprintSeedOverride: newSeed,
                 userAgentProfileOverride: profile
             )
-            self.recordAppliedBlockerState(forHost: host, shieldEnabled: self.isShieldEnabled)
+            self.recordAppliedBlockerState(forHost: ruleHost, shieldEnabled: self.isShieldEnabled)
             if let targetURL, self.deferredRestoreURLString == nil {
                 var req = URLRequest(url: targetURL, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 30)
                 req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
@@ -718,16 +785,30 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
 
     public func setShieldBypassedForCurrentHost(_ bypassed: Bool) {
         guard let host = currentBypassableHost else { return }
+        let ruleHost = activeRuleMatchHost ?? host
         mediaCapture.clear()
         if let onUpdateSiteRule {
             onUpdateSiteRule(host, bypassed ? -1 : 1, nil)
             guard let liveWV = backingWebView else { return }
             let controller = liveWV.configuration.userContentController
             let effectiveShield = resolvedEffectiveShield(forHost: host, globalEnabled: isShieldEnabled)
+            shieldApplyToken &+= 1
+            let token = shieldApplyToken
             Task { @MainActor [weak self] in
-                guard let self, let liveWV = self.backingWebView else { return }
-                await CleanroomContentBlocker.shared.apply(enabled: effectiveShield, to: controller, forHost: host)
-                self.recordAppliedBlockerState(forHost: host, shieldEnabled: self.isShieldEnabled)
+                guard let self,
+                      self.shieldApplyToken == token,
+                      let currentWV = self.backingWebView,
+                      currentWV === liveWV else { return }
+                await self.contentBlocker.apply(enabled: effectiveShield, to: controller, forHost: ruleHost)
+                guard self.shieldApplyToken == token, self.backingWebView === liveWV else {
+                    if self.backingWebView === liveWV {
+                        self.lastAppliedEffectiveShield = nil
+                        self.lastInstalledScriptSignature = nil
+                        self.syncContentBlockerForHostNavigation(self.activeRuleMatchHost)
+                    }
+                    return
+                }
+                self.recordAppliedBlockerState(forHost: ruleHost, shieldEnabled: self.isShieldEnabled)
                 if !self.currentURLString.isEmpty, self.deferredRestoreURLString == nil {
                     liveWV.reload()
                 }
@@ -735,12 +816,23 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
             return
         }
         let enabled = isShieldEnabled
+        shieldApplyToken &+= 1
+        let token = shieldApplyToken
         Task { @MainActor [weak self] in
-            await CleanroomContentBlocker.shared.setHostBypassed(bypassed, for: host)
-            guard let self, let liveWV = self.backingWebView else { return }
+            guard let self, self.shieldApplyToken == token else { return }
+            await self.contentBlocker.setHostBypassed(bypassed, for: host)
+            guard self.shieldApplyToken == token, let liveWV = self.backingWebView else { return }
             let controller = liveWV.configuration.userContentController
-            await CleanroomContentBlocker.shared.apply(enabled: enabled, to: controller, forHost: host)
-            self.recordAppliedBlockerState(forHost: host, shieldEnabled: enabled)
+            await self.contentBlocker.apply(enabled: enabled, to: controller, forHost: ruleHost)
+            guard self.shieldApplyToken == token, self.backingWebView === liveWV else {
+                if self.backingWebView === liveWV {
+                    self.lastAppliedEffectiveShield = nil
+                    self.lastInstalledScriptSignature = nil
+                    self.syncContentBlockerForHostNavigation(self.activeRuleMatchHost)
+                }
+                return
+            }
+            self.recordAppliedBlockerState(forHost: ruleHost, shieldEnabled: self.isShieldEnabled)
             if !self.currentURLString.isEmpty, self.deferredRestoreURLString == nil {
                 liveWV.reload()
             }
@@ -756,9 +848,19 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
     public var onShareURL: (@MainActor (URL) -> Void)?
     public var onCreateChildWebViewTab: (@MainActor (WKWebViewConfiguration, URL?) -> WKWebView?)?
     public var onRequestCloseSelf: (@MainActor () -> Void)?
+    /// Invoked when WebKit terminates the backing `WebContent` process (crash or Jetsam).
+    /// Returns `true` when this tab is currently active/visible so it can auto-recover once,
+    /// or `false` when inactive so it cleanly transitions to hibernated without leaving a dead WebView.
+    public var onWebContentProcessTerminated: (@MainActor () -> Bool)?
 
     public var isSecureConnection: Bool = false
     public var lastLoadError: WebLoadError?
+    public var pendingPasswordSaveOffer: PendingPasswordSaveOffer?
+    public var matchingSavedPasswords: [SavedPasswordEntry] = []
+    public var isPasswordFieldFocused: Bool = false
+    public var passwordVaultProfileID: String {
+        profileID ?? BrowserProfile.defaultID
+    }
     public var activeJSDialog: WebJSDialogRequest? {
         didSet {
             if let old = oldValue, old.id != activeJSDialog?.id {
@@ -777,7 +879,7 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
     public var hasActiveWKDownload: Bool = false
 
     public var activeShieldRuleCount: Int {
-        CleanroomContentBlocker.shared.activeRuleCount
+        contentBlocker.activeRuleCount
     }
 
     public var displayTabTitle: String {
@@ -829,14 +931,38 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
     public private(set) var hasLiveWebView: Bool = false
     /// True when this tab previously had a live page and was hibernated to reclaim RAM, holding `interactionState`.
     public private(set) var isHibernated: Bool = false
+    /// True when a deferred URL or persisted `interactionState` is staged with zero `WKWebView` allocated yet.
+    public private(set) var hasDeferredRestoreURL: Bool = false
+    /// User-controlled pin state; pinned tabs stay grouped at the leading edge and are exempted from routine hibernation.
+    public internal(set) var isPinned: Bool = false
+    /// Wall-clock timestamp recorded when the user left this tab (or opened it in background); `nil` while active.
+    public internal(set) var lastDeactivatedAt: Date?
+    /// True when this tab was preloaded in background (`⌘+Click`/middle-click) and has never been activated yet.
+    public internal(set) var wasLoadedInBackgroundWithoutActivation: Bool = false
+    /// Single-source-of-truth lifecycle state used by both tab eviction logic and UI indicators.
+    public var lifecycleState: TabLifecycleState {
+        if hasLiveWebView || activePDF != nil {
+            return .active
+        }
+        if isHibernated {
+            return .hibernated
+        }
+        if hasDeferredRestoreURL || savedInteractionState != nil {
+            return .deferred
+        }
+        return .empty
+    }
     /// Current effective page zoom (`0.5...2.0`, default `1.0`).
     public private(set) var pageZoom: Double = 1.0
     /// Marks this tab as running an active fingerprint/diagnostic audit (exempts it from LRU hibernation).
     public var isAuditInProgress: Bool = false
     /// Marks this tab as owning an active download (exempts it from LRU hibernation).
     public var hasActiveDownload: Bool = false
-    /// Last sampled `WKWebView` media playback state (used to exempt active media/PiP tabs from hibernation).
+    /// Last sampled `WKWebView` media playback state.
     public private(set) var lastKnownMediaPlaybackState: WKMediaPlaybackState = .none
+    /// True only when active playback is genuinely audible (not muted autoplay banners/GIFs)
+    /// and the user has actually visited the tab.
+    public private(set) var lastKnownHasAudibleMedia: Bool = false
 
     /// Live `WKWebView` allocated lazily on demand via `ensureWebView()`.
     /// Dormant/background/hibernated tabs never allocate a `WKWebView` until activated or explicitly accessed.
@@ -849,12 +975,16 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
         backingWebView
     }
 
-    /// True if this tab must never be hibernated due to active media/PiP, capture, downloads, probing, or auditing.
+    /// True if this tab must never be hibernated under normal LRU / idle sweeps
+    /// due to pin state, active audible media/PiP, capture, downloads, probing, or auditing.
     public var isExemptFromHibernation: Bool {
+        if isPinned {
+            return true
+        }
         if isProbingMedia || activeProbeCount > 0 || isAuditInProgress || hasActiveDownload || hasActiveWKDownload || isLoadingInlinePDF {
             return true
         }
-        if lastKnownMediaPlaybackState == .playing {
+        if lastKnownHasAudibleMedia && !wasLoadedInBackgroundWithoutActivation {
             return true
         }
         if let wv = backingWebView {
@@ -871,15 +1001,180 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
     public func refreshMediaPlaybackState() async -> WKMediaPlaybackState {
         guard let wv = backingWebView else {
             lastKnownMediaPlaybackState = .none
+            lastKnownHasAudibleMedia = false
             return .none
         }
         let state = await wv.requestMediaPlaybackState()
         lastKnownMediaPlaybackState = state
+        guard state == .playing, !wasLoadedInBackgroundWithoutActivation else {
+            lastKnownHasAudibleMedia = false
+            return state
+        }
+        lastKnownHasAudibleMedia = await Self.probeAudibleMediaPlayback(in: wv)
         return state
     }
 
+    /// True if this tab can be safely put to sleep by the user (inactive web tab with no active download, PDF, or capture).
+    public var canBePutToSleep: Bool {
+        guard hasLiveWebView,
+              activePDF == nil,
+              !hasActiveDownload,
+              !hasActiveWKDownload,
+              !isLoadingInlinePDF else {
+            return false
+        }
+        if let wv = backingWebView,
+           (wv.fullscreenState != .notInFullscreen
+            || wv.cameraCaptureState != .none
+            || wv.microphoneCaptureState != .none) {
+            return false
+        }
+        return true
+    }
+
+    /// Distinguishes genuinely audible media (unmuted `<video>`/`<audio>`, Web Audio `AudioContext`,
+    /// or cross-origin media iframes) from silent autoplay banners/GIF `<video muted autoplay>` loops.
+    internal static func probeAudibleMediaPlayback(in webView: WKWebView) async -> Bool {
+        let js = """
+            return (() => {
+              const els = document.querySelectorAll('video, audio');
+              if (els.length === 0) return true;
+              let sawPlaying = false;
+              for (let i = 0; i < els.length; i++) {
+                const m = els[i];
+                if (!m.paused && !m.ended) {
+                  sawPlaying = true;
+                  if (!m.muted && m.volume > 0) return true;
+                }
+              }
+              if (!sawPlaying) return true;
+              const iframes = document.querySelectorAll('iframe');
+              for (let i = 0; i < iframes.length; i++) {
+                try {
+                  const doc = iframes[i].contentDocument;
+                  if (!doc) return true;
+                  const subEls = doc.querySelectorAll('video, audio');
+                  for (let j = 0; j < subEls.length; j++) {
+                    const sm = subEls[j];
+                    if (!sm.paused && !sm.ended && !sm.muted && sm.volume > 0) return true;
+                  }
+                } catch (_) {
+                  return true;
+                }
+              }
+              return false;
+            })();
+            """
+        do {
+            let result = try await webView.callAsyncJavaScript(js, contentWorld: .defaultClient)
+            if let audible = result as? Bool {
+                return audible
+            }
+            if let num = result as? NSNumber {
+                return num.boolValue
+            }
+        } catch {
+            // If JS evaluation fails (e.g. restricted document), conservatively preserve `.playing`.
+            return true
+        }
+        return true
+    }
+
+    /// Returns serialized `WKWebView.interactionState` bytes (bounded by `maxBytes`) for SQLite persistence.
+    /// Never persists Private tabs or PDFs; captures live `WKWebView` state only when `captureLive == true`.
+    public func persistedInteractionStateData(maxBytes: Int, captureLive: Bool) -> Data? {
+        guard !isPrivate, activePDF == nil, !currentURLString.isEmpty, maxBytes > 0 else { return nil }
+        if let saved = savedInteractionState as? Data, !saved.isEmpty, saved.count <= maxBytes {
+            return saved
+        }
+        if captureLive,
+           let wv = backingWebView,
+           wv.url != nil,
+           let liveData = wv.interactionState as? Data,
+           !liveData.isEmpty,
+           liveData.count <= maxBytes {
+            return liveData
+        }
+        return nil
+    }
+
+    /// Scrubs in-memory `savedInteractionState` when browsing history or cookies/sessions are cleared,
+    /// converting hibernated tabs cleanly to fresh URL reloads on next activation.
+    public func clearSavedInteractionState() {
+        interactionStateRestoreGeneration &+= 1
+        isPendingAsyncInteractionStateRestore = false
+        savedInteractionState = nil
+        if isHibernated {
+            isHibernated = false
+            if activePDF == nil, !currentURLString.isEmpty {
+                deferredRestoreURLString = currentURLString
+            }
+        }
+    }
+
+    private func resolveLazyInteractionStateIfNeeded() {
+        guard savedInteractionState == nil, let loader = interactionStateLoader else { return }
+        interactionStateLoader = nil
+        if let data = loader(), !data.isEmpty {
+            savedInteractionState = data
+        }
+    }
+
+    /// Wipes both serialized `interactionState` AND live `WKBackForwardList` / PDF navigation stacks
+    /// so cleared browsing history or sessions can never resurface via Back navigation or future flushes.
+    public func scrubHistoryAndRebuildIfLoaded(isActiveTab: Bool) {
+        interactionStateRestoreGeneration &+= 1
+        isPendingAsyncInteractionStateRestore = false
+        savedInteractionState = nil
+        pdfBackStack.removeAll()
+        pdfForwardStack.removeAll()
+        pdfReturnAfterWebBackEntry = nil
+        canGoBack = false
+        canGoForward = false
+
+        if let wv = backingWebView {
+            if activePDF != nil {
+                // Keep the open PDF intact while wiping the underlying WebView's back/forward stack.
+                detachWebViewResources(wv)
+                isHibernated = false
+                return
+            }
+            let urlToReload = (wv.url?.absoluteString.isEmpty == false ? wv.url?.absoluteString : nil) ?? currentURLString
+            if !urlToReload.isEmpty {
+                currentURLString = urlToReload
+            }
+            detachWebViewResources(wv)
+            isHibernated = false
+            if !urlToReload.isEmpty {
+                if isActiveTab {
+                    load(urlString: urlToReload, clearPreviousStreams: false)
+                } else {
+                    deferredRestoreURLString = urlToReload
+                }
+            }
+            return
+        }
+
+        clearSavedInteractionState()
+    }
+
     private var backingWebView: WKWebView?
-    private var savedInteractionState: Any?
+    /// Any assignment (including `nil`) supersedes a pending lazy SQLite loader so a stale on-disk blob
+    /// can never resurface after hibernation, explicit navigation, or history scrubbing.
+    private var savedInteractionState: Any? {
+        didSet { interactionStateLoader = nil }
+    }
+    /// Deferred tabs restored with `loadOpenTabs(includeInteractionState: false)` fetch their serialized
+    /// back/forward stack from SQLite only when hydrated (`ensureWebView()` / `hydrateDeferredURLIfNeeded()`).
+    @ObservationIgnored public var interactionStateLoader: (@MainActor () -> Data?)?
+    /// True while a deferred tab still owns an un-fetched on-disk `interaction_state` blob; snapshot writers
+    /// must carry it forward (`preserveExistingInteractionState`) instead of erasing it.
+    internal var hasPendingLazyInteractionState: Bool {
+        interactionStateLoader != nil
+    }
+    /// Largest `WKWebView.interactionState` retained in RAM across hibernation (same bound as SQLite persistence).
+    private static let maxRetainedInteractionStateBytes = TabCachingBudget.defaultMaxPersistedInteractionStateBytes
+    internal let contentBlocker: CleanroomContentBlocker
     private let websiteDataStoreProvider: (@MainActor () -> WKWebsiteDataStore)?
     private let siteRuleProvider: (@MainActor (String) -> SiteRuleRecord?)?
     private let profileFingerprintSeedProvider: (@MainActor () -> String?)?
@@ -898,15 +1193,79 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
     private var isSyntheticDarkActive: Bool = false
     private var lastInstalledScriptSignature: String?
     private var lastAppliedEffectiveShield: Bool?
+    private var lastAppliedShieldTier: SiteShieldTier?
     private var lastAttachedRuleListGeneration: UInt64?
-    private var lastAppliedUserAgentProfile: BrowserUserAgentProfile?
-    private var lastAppliedAutoDarkMode: Bool?
-    private var lastAppliedDarkConfigKey: String?
-    private var lastCommittedDocumentKey: String?
-    private var deferredRestoreURLString: String?
-    private var isCapturingSnapshot: Bool = false
+    private var lastAttachedUserRuleListGeneration: UInt64?
+    @ObservationIgnored private var shieldApplyToken: UInt64 = 0
+    @ObservationIgnored private var navigationGeneration: UInt64 = 0
+    internal private(set) var lastAppliedCosmeticTier: CleanroomContentBlocker.CosmeticTier?
+    private var attachedNetworkLists: [WKContentRuleList] = []
+    private var attachedGenericCosmeticLists: [WKContentRuleList] = []
+    private var attachedSpecificCosmeticLists: [WKContentRuleList] = []
+    private var attachedUserRuleList: WKContentRuleList?
+    internal var attachedNetworkRuleListCount: Int { attachedNetworkLists.count }
+    internal var attachedGenericCosmeticRuleListCount: Int { attachedGenericCosmeticLists.count }
+    internal var attachedSpecificCosmeticRuleListCount: Int { attachedSpecificCosmeticLists.count }
+
+    internal struct ClickGestureAudit: Sendable {
+        let isTrusted: Bool
+        let isInvisibleOverlay: Bool
+        let overMedia: Bool
+        let areaRatio: Double
+        let anchorHref: String?
+        let anchorTargetBlank: Bool
+        let isMainFrame: Bool
+        let recordedAt: ContinuousClock.Instant
+    }
+
+    @ObservationIgnored private var lastClickGestureAudit: ClickGestureAudit?
+    internal private(set) var isPendingPopupQuarantine: Bool = false
+    @ObservationIgnored private var popupQuarantineOpenerURL: URL?
+    @ObservationIgnored private var popupQuarantineDeadline: ContinuousClock.Instant?
+    @ObservationIgnored private weak var popupQuarantineOpenerSession: CleanroomWebKitSession?
+    @ObservationIgnored private var pendingExplicitLoadURL: URL?
+    private struct RecentSanitizedNavigation {
+        let original: String
+        let sanitized: String
+        let hopCount: Int
+        let recordedAt: ContinuousClock.Instant
+    }
+    @ObservationIgnored private var recentSanitizedNavigation: RecentSanitizedNavigation?
+    @ObservationIgnored private var lastAppliedUserAgentProfile: BrowserUserAgentProfile?
+    @ObservationIgnored private var lastAppliedAutoDarkMode: Bool?
+    @ObservationIgnored private var lastAppliedDarkConfigKey: String?
+    @ObservationIgnored private var lastCommittedDocumentKey: String?
+    @ObservationIgnored private var darkFetchInFlightCount: Int = 0
+    @ObservationIgnored private var darkFetchNavigationCount: Int = 0
+    @ObservationIgnored private var darkFetchSessionGeneration: UInt64 = 0
+    private static let maxConcurrentDarkFetches = 16
+    private static let maxDarkFetchesPerNavigation = 120
+    #if targetEnvironment(macCatalyst)
+    fileprivate struct MacHoverContextHit {
+        let linkURL: URL?
+        let imageURL: URL?
+        let cssRect: CGRect?
+        let updatedAt: TimeInterval
+    }
+    @ObservationIgnored fileprivate var macHoverContextHit: MacHoverContextHit?
+    @ObservationIgnored private var macContextMenuBridge: MacWebViewContextMenuBridge?
+    @ObservationIgnored private weak var macContextMenuInteraction: UIContextMenuInteraction?
+    @ObservationIgnored private weak var macContextMenuHostView: UIView?
+    #endif
+    private var deferredRestoreURLString: String? {
+        didSet {
+            let next = (deferredRestoreURLString != nil)
+            if hasDeferredRestoreURL != next {
+                hasDeferredRestoreURL = next
+            }
+        }
+    }
+    @ObservationIgnored private var lastWebContentCrashRecoveryAt: Date?
+    @ObservationIgnored private var interactionStateRestoreGeneration: UInt64 = 0
+    @ObservationIgnored private var isPendingAsyncInteractionStateRestore: Bool = false
+    @ObservationIgnored private var isCapturingSnapshot: Bool = false
     private var needsSettingsSyncOnActivate: Bool = false
-    private var lastOpenTabTimestamp: ContinuousClock.Instant?
+    @ObservationIgnored private var lastOpenTabTimestamp: ContinuousClock.Instant?
     private struct PendingInlinePDFCapture {
         let generation: UInt64
         let sourceURL: URL
@@ -923,28 +1282,45 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
         let pageIndex: Int
     }
 
-    private var activeWKDownloads: [ObjectIdentifier: WKDownload] = [:]
-    private var wkDownloadDestinations: [ObjectIdentifier: URL] = [:]
-    private var pendingInlinePDFCapture: PendingInlinePDFCapture?
-    private var inlinePDFDownloads: [ObjectIdentifier: PendingInlinePDFCapture] = [:]
-    private var activeInlinePDFDownloadKey: ObjectIdentifier?
-    private var inlinePDFProgressObservation: NSKeyValueObservation?
-    private var inlinePDFGeneration: UInt64 = 0
+    @ObservationIgnored private var activeWKDownloads: [ObjectIdentifier: WKDownload] = [:]
+    @ObservationIgnored private var wkDownloadDestinations: [ObjectIdentifier: URL] = [:]
+    @ObservationIgnored private var pendingInlinePDFCapture: PendingInlinePDFCapture?
+    @ObservationIgnored private var inlinePDFDownloads: [ObjectIdentifier: PendingInlinePDFCapture] = [:]
+    @ObservationIgnored private var activeInlinePDFDownloadKey: ObjectIdentifier?
+    @ObservationIgnored private var inlinePDFProgressObservation: NSKeyValueObservation?
+    @ObservationIgnored private var inlinePDFGeneration: UInt64 = 0
     private var pdfBackStack: [PDFHistoryEntry] = []
     private var pdfForwardStack: [PDFHistoryEntry] = []
     private var pdfReturnAfterWebBackEntry: (entry: PDFHistoryEntry, webBackCountAtPush: Int)?
-    private var approvedLANTrustCertHashes: Set<String> = []
-    private var progressObservation: NSKeyValueObservation?
-    private var titleObservation: NSKeyValueObservation?
-    private var urlObservation: NSKeyValueObservation?
-    private var backObservation: NSKeyValueObservation?
-    private var forwardObservation: NSKeyValueObservation?
-    private var underPageColorObservation: NSKeyValueObservation?
-    private var themeColorObservation: NSKeyValueObservation?
-    private var secureContentObservation: NSKeyValueObservation?
+    @ObservationIgnored private var approvedLANTrustCertHashes: Set<String> = []
+    @ObservationIgnored private var loadingObservation: NSKeyValueObservation?
+    @ObservationIgnored private var progressObservation: NSKeyValueObservation?
+    @ObservationIgnored private var titleObservation: NSKeyValueObservation?
+    @ObservationIgnored private var urlObservation: NSKeyValueObservation?
+    @ObservationIgnored private var backObservation: NSKeyValueObservation?
+    @ObservationIgnored private var forwardObservation: NSKeyValueObservation?
+    @ObservationIgnored private var underPageColorObservation: NSKeyValueObservation?
+    @ObservationIgnored private var themeColorObservation: NSKeyValueObservation?
+    @ObservationIgnored private var secureContentObservation: NSKeyValueObservation?
 
     public convenience override init() {
         self.init(isPrivate: false)
+    }
+
+    /// Safety net for sessions released without `teardown()`: unhooks WebKit delegates and script handlers
+    /// so a lingering `WKWebView` (still referenced by a view hierarchy or WebKit) can never message a dead tab.
+    /// Avoids anything that forms a weak reference to `self` (illegal for an NSObject mid-deallocation).
+    isolated deinit {
+        inlinePDFProgressObservation?.invalidate()
+        for download in activeWKDownloads.values {
+            download.delegate = nil
+            download.cancel(nil)
+        }
+        guard let wv = backingWebView else { return }
+        wv.navigationDelegate = nil
+        wv.uiDelegate = nil
+        wv.stopLoading()
+        wv.configuration.userContentController.removeAllScriptMessageHandlers()
     }
 
     public convenience init(isPrivate: Bool) {
@@ -955,6 +1331,7 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
         id: UUID,
         isPrivate: Bool,
         profileID: String? = nil,
+        contentBlocker: CleanroomContentBlocker = .shared,
         websiteDataStoreProvider: (@MainActor () -> WKWebsiteDataStore)? = nil,
         privateWebsiteDataStoreProvider: (@MainActor () -> WKWebsiteDataStore)? = nil,
         siteRuleProvider: (@MainActor (String) -> SiteRuleRecord?)? = nil,
@@ -965,6 +1342,7 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
         self.id = id
         self.isPrivate = isPrivate
         self.profileID = isPrivate ? nil : (profileID ?? BrowserProfile.defaultID)
+        self.contentBlocker = contentBlocker
         self.websiteDataStoreProvider = websiteDataStoreProvider ?? privateWebsiteDataStoreProvider
         self.siteRuleProvider = siteRuleProvider
         self.profileFingerprintSeedProvider = profileFingerprintSeedProvider
@@ -996,19 +1374,50 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
         if let existing = backingWebView {
             return existing
         }
+        return ensureWebView(initialHost: URL(string: currentURLString)?.host())
+    }
+
+    /// Variant used by navigations that already know their destination host, so the very first script/UA/zoom
+    /// install targets that host instead of the stale `currentURLString` (avoids an immediate reinstall).
+    @discardableResult
+    internal func ensureWebView(initialHost: String?) -> WKWebView {
+        if let existing = backingWebView {
+            return existing
+        }
+        resolveLazyInteractionStateIfNeeded()
 
         let config = WKWebViewConfiguration()
         config.websiteDataStore = websiteDataStoreProvider?()
             ?? (isPrivate ? .nonPersistent() : .default())
 
-        let initialHost = URL(string: currentURLString)?.host()
         let wv = configureAndInstallWebView(configuration: config, initialHost: initialHost)
 
         if let savedState = savedInteractionState {
             savedInteractionState = nil
+            let fallbackURL = deferredRestoreURLString ?? currentURLString
             deferredRestoreURLString = nil
-            syncContentBlockerForHostNavigation(initialHost)
-            wv.interactionState = savedState
+            let shieldEnabled = (lastAppliedEffectiveShield == true)
+            if !shieldEnabled || hasCompiledRuleLists(contentBlocker) {
+                syncContentBlockerForHostNavigation(initialHost)
+                wv.interactionState = savedState
+            } else {
+                // Cold-launch restore: wait for cached content-blocker bytecode (~5–15 ms mmap)
+                // before applying `interactionState` so initial network requests are blocked from frame 1.
+                interactionStateRestoreGeneration &+= 1
+                let gen = interactionStateRestoreGeneration
+                isPendingAsyncInteractionStateRestore = true
+                Task { @MainActor [weak self] in
+                    guard let self, self.backingWebView === wv, self.interactionStateRestoreGeneration == gen else { return }
+                    _ = await self.contentBlocker.fastRestoreCachedListsIfAvailable()
+                    guard self.backingWebView === wv, self.interactionStateRestoreGeneration == gen else { return }
+                    self.isPendingAsyncInteractionStateRestore = false
+                    self.syncContentBlockerForHostNavigation(initialHost)
+                    wv.interactionState = savedState
+                    if wv.backForwardList.currentItem == nil && !wv.isLoading && !fallbackURL.isEmpty {
+                        self.load(urlString: fallbackURL, clearPreviousStreams: true)
+                    }
+                }
+            }
         }
 
         return wv
@@ -1029,12 +1438,34 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
            let scheme = initialURL.scheme?.lowercased(),
            (scheme == "http" || scheme == "https") {
             currentURLString = initialURL.absoluteString
+        } else {
+            // Quarantine deferred `about:blank` / URL-less child tabs so their first real navigation
+            // is evaluated against `$popup` rules before a delayed popunder redirect can escape.
+            markAsPopupQuarantine(openerURL: nil, openerSession: nil)
         }
 
         return configureAndInstallWebView(
             configuration: configuration,
             initialHost: initialURL?.host()
         )
+    }
+
+    internal func markAsPopupQuarantine(
+        openerURL: URL?,
+        openerSession: CleanroomWebKitSession?,
+        ttl: Duration = .seconds(4)
+    ) {
+        isPendingPopupQuarantine = true
+        popupQuarantineOpenerURL = openerURL
+        popupQuarantineOpenerSession = openerSession
+        popupQuarantineDeadline = .now + ttl
+    }
+
+    private func clearPopupQuarantine() {
+        isPendingPopupQuarantine = false
+        popupQuarantineOpenerURL = nil
+        popupQuarantineDeadline = nil
+        popupQuarantineOpenerSession = nil
     }
 
     private func configureAndInstallWebView(
@@ -1065,27 +1496,47 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
             privateFingerprintSeed = FingerprintShieldEngine.generateCryptographicSeed()
         }
         let activeBootSeed = effectiveFingerprintSeed
-        let blocker = CleanroomContentBlocker.shared
-        let normalizedInitialHost = blocker.normalizeBypassHost(initialHost)
-        let effectiveInitialShield = resolvedEffectiveShield(
-            forHost: normalizedInitialHost,
+        let blocker = contentBlocker
+        let siteHost = blocker.normalizeSiteRuleHost(initialHost)
+        let ruleHost = blocker.normalizeRuleMatchHost(initialHost)
+        let initialShieldTier = resolvedEffectiveShieldTier(
+            forHost: siteHost,
             globalEnabled: isShieldEnabled
         )
+        let effectiveInitialShield = initialShieldTier.isEnabled
+        let initialTier: CleanroomContentBlocker.CosmeticTier? = effectiveInitialShield
+            ? blocker.cosmeticTier(forHost: ruleHost)
+            : nil
         // Synchronous 0-frame pre-execution install of the complete script set + already-warm rule lists
         // so the very first navigation never triggers a redundant `removeAllUserScripts()` / `add(list)` cycle.
         blocker.installUserScripts(
             on: contentController,
             shieldEnabled: effectiveInitialShield,
-            forHost: normalizedInitialHost,
+            forHost: ruleHost,
             includeFingerprintShield: activeBootSeed != nil,
             fingerprintSeedOverride: activeBootSeed,
             userAgentProfileOverride: activeUAProfile,
-            autoWebPageDarkModeOverride: activeAutoDark
+            autoWebPageDarkModeOverride: activeAutoDark,
+            cosmeticTierOverride: initialTier
         )
-        if effectiveInitialShield && !blocker.compiledLists.isEmpty {
-            for list in blocker.compiledLists {
-                contentController.add(list)
-            }
+        self.lastAppliedShieldTier = initialShieldTier
+        if effectiveInitialShield && hasCompiledRuleLists(blocker), let initialTier {
+            attachFullRuleListBuckets(
+                on: contentController,
+                tier: initialTier,
+                blocker: blocker
+            )
+            self.lastAttachedRuleListGeneration = blocker.compiledListsGeneration
+            self.lastAttachedUserRuleListGeneration = blocker.userRuleListGeneration
+            self.lastAppliedCosmeticTier = initialTier
+        } else {
+            self.attachedNetworkLists = []
+            self.attachedGenericCosmeticLists = []
+            self.attachedSpecificCosmeticLists = []
+            self.attachedUserRuleList = nil
+            self.lastAttachedRuleListGeneration = nil
+            self.lastAttachedUserRuleListGeneration = nil
+            self.lastAppliedCosmeticTier = nil
         }
         config.userContentController = contentController
 
@@ -1106,13 +1557,13 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
         self.backingWebView = wv
         self.hasLiveWebView = true
         self.isHibernated = false
+        self.needsSettingsSyncOnActivate = false
         self.pageZoom = activeZoom
         self.lastAppliedUserAgentProfile = activeUAProfile
         self.lastAppliedAutoDarkMode = activeAutoDark
         self.lastAppliedDarkConfigKey = Self.darkConfigKey(effectiveEnabled: activeAutoDark)
-        self.lastInstalledScriptSignature = computeScriptSignature(forHost: normalizedInitialHost, shieldEnabled: isShieldEnabled)
+        self.lastInstalledScriptSignature = computeScriptSignature(forHost: ruleHost, shieldEnabled: isShieldEnabled)
         self.lastAppliedEffectiveShield = effectiveInitialShield
-        self.lastAttachedRuleListGeneration = (effectiveInitialShield && !blocker.compiledLists.isEmpty) ? blocker.compiledListsGeneration : nil
         self.mediaCapture.attach(webView: wv)
 
         contentController.add(
@@ -1120,19 +1571,27 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
             name: BrowserInjectedScripts.snifferMessageHandlerName
         )
         contentController.addScriptMessageHandler(
-            WeakDarkFetchMessageProxy(),
+            WeakDarkFetchMessageProxy(target: self),
             contentWorld: .page,
             name: DarkReaderEngine.fetchMessageHandlerName
         )
+        contentController.add(
+            WeakClientBridgeMessageProxy(target: self),
+            contentWorld: .defaultClient,
+            name: BrowserInjectedScripts.clientBridgeMessageHandlerName
+        )
         wv.navigationDelegate = self
         wv.uiDelegate = self
+        #if targetEnvironment(macCatalyst)
+        installMacContextMenuInteraction(on: wv)
+        #endif
 
         installObservations(on: wv)
 
         blocker.registerController(
             contentController,
             profileID: profileID,
-            currentHostProvider: { [weak self] in self?.activeNavigationHost },
+            currentHostProvider: { [weak self] in self?.activeRuleMatchHost },
             isEnabledProvider: { [weak self] in
                 guard let self else { return false }
                 return self.resolvedEffectiveShield(forHost: self.activeNavigationHost, globalEnabled: self.isShieldEnabled)
@@ -1149,13 +1608,19 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
                 return self.resolvedAutoDarkMode(global: CleanroomBrowserStore.persistedAutoWebPageDarkMode)
             }
         )
+        blocker.noteControllerRuleListState(
+            contentController,
+            enabled: effectiveInitialShield && lastAttachedRuleListGeneration != nil,
+            generation: lastAttachedRuleListGeneration,
+            tier: lastAppliedCosmeticTier
+        )
 
-        if effectiveInitialShield && blocker.compiledLists.isEmpty {
+        if effectiveInitialShield && !hasCompiledRuleLists(blocker) {
             Task { @MainActor [weak self] in
                 guard let self, self.backingWebView === wv else { return }
-                let restored = await CleanroomContentBlocker.shared.fastRestoreCachedListsIfAvailable()
-                guard self.backingWebView === wv, !restored.isEmpty else { return }
-                self.syncContentBlockerForHostNavigation(self.activeNavigationHost)
+                let restored = await self.contentBlocker.fastRestoreCachedListsIfAvailable()
+                guard self.backingWebView === wv, (!restored.isEmpty || self.hasCompiledRuleLists(self.contentBlocker)) else { return }
+                self.syncContentBlockerForHostNavigation(self.activeRuleMatchHost)
             }
         }
 
@@ -1163,6 +1628,19 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
     }
 
     private func installObservations(on wv: WKWebView) {
+        loadingObservation = wv.observe(\.isLoading, options: [.new]) { [weak self] view, _ in
+            MainActor.assumeIsolated {
+                guard let self, self.backingWebView === view,
+                      !self.isLoadingInlinePDF, self.activePDF == nil else { return }
+                let next = view.isLoading
+                if next && !self.isLoading {
+                    self.navigationGeneration &+= 1
+                }
+                if self.isLoading != next {
+                    self.isLoading = next
+                }
+            }
+        }
         progressObservation = wv.observe(\.estimatedProgress, options: [.new]) { [weak self] view, _ in
             MainActor.assumeIsolated {
                 guard let self, self.backingWebView === view,
@@ -1453,6 +1931,9 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
         dismissActivePDF(restoreUnderlyingWebMetadata: false)
         deferredRestoreURLString = nil
         savedInteractionState = nil
+        interactionStateRestoreGeneration &+= 1
+        isPendingAsyncInteractionStateRestore = false
+        isHibernated = false
         lastLoadError = nil
         lastBlockedPopupURL = nil
         if !preserveNavigationHistory {
@@ -1733,8 +2214,13 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
     }
 
     public func allowLastBlockedPopup() {
-        guard let url = lastBlockedPopupURL else { return }
+        guard let url = lastBlockedPopupURL ?? pageShieldStats.lastBlockedPopupURL else { return }
         lastBlockedPopupURL = nil
+        if pageShieldStats.lastBlockedPopupURL != nil {
+            var updated = pageShieldStats
+            updated.lastBlockedPopupURL = nil
+            pageShieldStats = updated
+        }
         if let onOpenLinkInTab {
             onOpenLinkInTab(url, isPrivate, true)
         } else {
@@ -1746,10 +2232,83 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
         lastBlockedPopupURL = nil
     }
 
+    private func recordBlockedPopup(url: URL?, showBanner: Bool) {
+        blockedPopupCount += 1
+        var updated = pageShieldStats
+        updated.blockedPopupCount += 1
+        if let url {
+            updated.lastBlockedPopupURL = url
+        }
+        pageShieldStats = updated
+        if showBanner, let url {
+            lastBlockedPopupURL = url
+        }
+    }
+
+    private func resetPageShieldStats(forHost rawHost: String?) {
+        let siteHost = contentBlocker.normalizeSiteRuleHost(rawHost)
+        let ruleHost = contentBlocker.normalizeRuleMatchHost(rawHost)
+        let effective = resolvedEffectiveShield(forHost: siteHost, globalEnabled: isShieldEnabled)
+        let scriptletCount = effective ? contentBlocker.matchedScriptletCount(forHost: ruleHost) : 0
+        pageShieldStats = PageShieldStats(appliedScriptletCount: scriptletCount)
+    }
+
+    // MARK: - On-Demand Element Zapper & Picker (`.defaultClient`)
+
+    public func startElementPicker(mode: ElementPickerMode) {
+        guard let wv = backingWebView else { return }
+        activeElementPickerMode = mode
+        elementPickerState = ElementPickerState(mode: mode)
+        let script = ShieldRuntimeProbes.makeElementPickerActivationScript(mode: mode.rawValue)
+        wv.evaluateJavaScript(script, in: nil, in: .defaultClient, completionHandler: nil)
+    }
+
+    public func stepElementPicker(direction: Int) {
+        guard activeElementPickerMode == .picker, let wv = backingWebView else { return }
+        let js = direction >= 0
+            ? "typeof window.__dysPickerStepParent === 'function' ? window.__dysPickerStepParent() : false;"
+            : "typeof window.__dysPickerStepChild === 'function' ? window.__dysPickerStepChild() : false;"
+        wv.evaluateJavaScript(js, in: nil, in: .defaultClient, completionHandler: nil)
+    }
+
+    public func undoLastZappedElement() {
+        guard activeElementPickerMode == .zapper, let wv = backingWebView else { return }
+        let js = "typeof window.__dysPickerUndoZap === 'function' ? window.__dysPickerUndoZap() : false;"
+        wv.evaluateJavaScript(js, in: nil, in: .defaultClient, completionHandler: nil)
+    }
+
+    public func confirmElementPicker() {
+        guard let mode = activeElementPickerMode, let wv = backingWebView else { return }
+        let js = "typeof window.__dysPickerConfirm === 'function' ? window.__dysPickerConfirm() : false;"
+        wv.evaluateJavaScript(js, in: nil, in: .defaultClient, completionHandler: nil)
+        if mode == .zapper {
+            activeElementPickerMode = nil
+            elementPickerState = nil
+        }
+    }
+
+    public func cancelElementPicker() {
+        let wasActive = (activeElementPickerMode != nil || elementPickerState != nil)
+        activeElementPickerMode = nil
+        elementPickerState = nil
+        guard wasActive, let wv = backingWebView else { return }
+        let js = "typeof window.__dysPickerCancel === 'function' ? window.__dysPickerCancel(true) : false;"
+        wv.evaluateJavaScript(js, in: nil, in: .defaultClient, completionHandler: nil)
+    }
+
     // MARK: - Host Normalization & Content Blocker Synchronization
 
+    /// Normalized site-rule host (`www.` stripped) for user-facing per-site settings, bypasses, and Dark Reader.
     private var activeNavigationHost: String? {
-        CleanroomContentBlocker.shared.normalizeBypassHost(
+        contentBlocker.normalizeSiteRuleHost(
+            (backingWebView?.url ?? URL(string: currentURLString))?.host()
+        )
+    }
+
+    /// Exact rule-matching host (lowercase, trailing dots trimmed, `www.` preserved) for scriptlet,
+    /// cosmetic tier (`$generichide`/`$elemhide`/`$specifichide`), and filter matching.
+    private var activeRuleMatchHost: String? {
+        contentBlocker.normalizeRuleMatchHost(
             (backingWebView?.url ?? URL(string: currentURLString))?.host()
         )
     }
@@ -1758,7 +2317,7 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
         global: BrowserUserAgentProfile,
         forHost hostOverride: String? = nil
     ) -> BrowserUserAgentProfile {
-        let candidateHost = hostOverride ?? activeNavigationHost
+        let candidateHost = contentBlocker.normalizeSiteRuleHost(hostOverride) ?? activeNavigationHost
         if let candidateHost,
            let rule = siteRuleProvider?(candidateHost) {
             if rule.uaMode == 1 { return .iosSafari }
@@ -1771,7 +2330,7 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
         global: Bool,
         forHost hostOverride: String? = nil
     ) -> Bool {
-        let candidateHost = hostOverride ?? activeNavigationHost
+        let candidateHost = contentBlocker.normalizeSiteRuleHost(hostOverride) ?? activeNavigationHost
         if let candidateHost,
            let rule = siteRuleProvider?(candidateHost) {
             if rule.darkMode == 1 { return true }
@@ -1780,28 +2339,40 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
         return global
     }
 
+    public func resolvedEffectiveShieldTier(
+        forHost hostOverride: String? = nil,
+        globalEnabled: Bool? = nil
+    ) -> SiteShieldTier {
+        let effectiveGlobal = globalEnabled ?? isShieldEnabled
+        let candidateHost = contentBlocker.normalizeSiteRuleHost(hostOverride) ?? activeNavigationHost
+        if let candidateHost,
+           let rule = siteRuleProvider?(candidateHost) {
+            if rule.shieldMode == SiteShieldTier.aggressive.rawValue { return .aggressive }
+            if rule.shieldMode >= SiteShieldTier.standard.rawValue { return .standard }
+            if rule.shieldMode == SiteShieldTier.off.rawValue { return .off }
+        }
+        if profileID == nil || profileID == BrowserProfile.defaultID {
+            return contentBlocker.effectiveShieldEnabled(
+                globalEnabled: effectiveGlobal,
+                forHost: candidateHost
+            ) ? .standard : .off
+        }
+        return effectiveGlobal ? .standard : .off
+    }
+
+    public var currentShieldTier: SiteShieldTier {
+        resolvedEffectiveShieldTier(forHost: currentBypassableHost, globalEnabled: isShieldEnabled)
+    }
+
     private func resolvedEffectiveShield(
         forHost hostOverride: String? = nil,
         globalEnabled: Bool? = nil
     ) -> Bool {
-        let effectiveGlobal = globalEnabled ?? isShieldEnabled
-        let candidateHost = hostOverride ?? activeNavigationHost
-        if let candidateHost,
-           let rule = siteRuleProvider?(candidateHost) {
-            if rule.shieldMode == 1 { return true }
-            if rule.shieldMode == -1 { return false }
-        }
-        if profileID == nil || profileID == BrowserProfile.defaultID {
-            return CleanroomContentBlocker.shared.effectiveShieldEnabled(
-                globalEnabled: effectiveGlobal,
-                forHost: candidateHost
-            )
-        }
-        return effectiveGlobal
+        resolvedEffectiveShieldTier(forHost: hostOverride, globalEnabled: globalEnabled).isEnabled
     }
 
     private func resolvedPageZoom(forHost hostOverride: String? = nil) -> Double {
-        let candidateHost = hostOverride ?? activeNavigationHost
+        let candidateHost = contentBlocker.normalizeSiteRuleHost(hostOverride) ?? activeNavigationHost
         if let candidateHost,
            let zoom = siteRuleProvider?(candidateHost)?.pageZoom {
             return SiteRuleRecord.clampedZoom(zoom)
@@ -1809,110 +2380,266 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
         return 1.0
     }
 
-    /// Keyed strictly on effective injected script inputs (NOT raw hostname) so routine cross-site
-    /// navigations across the ~95% of websites with zero per-host scriptlets skip `removeAllUserScripts()`
+    private func hasCompiledRuleLists(_ blocker: CleanroomContentBlocker) -> Bool {
+        !blocker.compiledNetworkLists.isEmpty
+            || !blocker.compiledGenericCosmeticLists.isEmpty
+            || !blocker.compiledSpecificCosmeticLists.isEmpty
+            || blocker.compiledUserRuleList != nil
+            || !blocker.compiledLists.isEmpty
+    }
+
+    private func attachFullRuleListBuckets(
+        on controller: WKUserContentController,
+        tier: CleanroomContentBlocker.CosmeticTier,
+        blocker: CleanroomContentBlocker
+    ) {
+        let network = blocker.compiledNetworkLists
+        let wantGeneric = (tier == .full || tier == .genericOnly)
+        let wantSpecific = (tier == .full || tier == .specificOnly)
+        let generic = wantGeneric ? blocker.compiledGenericCosmeticLists : []
+        let specific = wantSpecific ? blocker.compiledSpecificCosmeticLists : []
+        let userList = blocker.compiledUserRuleList
+
+        if network.isEmpty && blocker.compiledGenericCosmeticLists.isEmpty
+            && blocker.compiledSpecificCosmeticLists.isEmpty && userList == nil
+            && !blocker.compiledLists.isEmpty {
+            for list in blocker.compiledLists {
+                controller.add(list)
+            }
+            attachedNetworkLists = blocker.compiledLists
+            attachedGenericCosmeticLists = []
+            attachedSpecificCosmeticLists = []
+            attachedUserRuleList = nil
+            return
+        }
+
+        for list in network { controller.add(list) }
+        for list in generic { controller.add(list) }
+        for list in specific { controller.add(list) }
+        if let userList { controller.add(userList) }
+
+        attachedNetworkLists = network
+        attachedGenericCosmeticLists = generic
+        attachedSpecificCosmeticLists = specific
+        attachedUserRuleList = userList
+    }
+
+    private func clearTrackedRuleLists() {
+        attachedNetworkLists = []
+        attachedGenericCosmeticLists = []
+        attachedSpecificCosmeticLists = []
+        attachedUserRuleList = nil
+        lastAttachedRuleListGeneration = nil
+        lastAttachedUserRuleListGeneration = nil
+        lastAppliedCosmeticTier = nil
+    }
+
+    /// Keyed strictly on effective injected script inputs (NOT raw hostname or cosmetic tier) so routine
+    /// cross-site navigations and surgical `$generichide`/`$elemhide` transitions skip `removeAllUserScripts()`
     /// and retain JavaScriptCore's compiled bytecode cache across navigations.
     private func computeScriptSignature(forHost host: String?, shieldEnabled: Bool) -> String {
-        let blocker = CleanroomContentBlocker.shared
-        let h = blocker.normalizeBypassHost(host)
-        let effective = resolvedEffectiveShield(forHost: h, globalEnabled: shieldEnabled)
-        let ua = resolvedUserAgentProfile(global: effectiveProfileUserAgent, forHost: h).rawValue
-        let autoDark = resolvedAutoDarkMode(global: CleanroomBrowserStore.persistedAutoWebPageDarkMode, forHost: h)
+        let blocker = contentBlocker
+        let siteHost = blocker.normalizeSiteRuleHost(host)
+        let ruleHost = blocker.normalizeRuleMatchHost(host)
+        let effective = resolvedEffectiveShield(forHost: siteHost, globalEnabled: shieldEnabled)
+        let ua = resolvedUserAgentProfile(global: effectiveProfileUserAgent, forHost: siteHost).rawValue
+        let autoDark = resolvedAutoDarkMode(global: CleanroomBrowserStore.persistedAutoWebPageDarkMode, forHost: siteHost)
         let dark = DarkReaderEngine.shared
         let darkBehavior = dark.modeBehavior
         let darkPreset = dark.themePreset
         let needsDarkDetector: Bool = {
-            guard autoDark, let h, !h.isEmpty else { return false }
-            if (profileID == nil || profileID == BrowserProfile.defaultID) && dark.isHostBypassed(h) { return false }
-            return !darkPreset.isDarkScheme || !dark.isKnownNativeDarkHostIfCached(h)
+            guard autoDark, let siteHost, !siteHost.isEmpty else { return false }
+            if (profileID == nil || profileID == BrowserProfile.defaultID) && dark.isHostBypassed(siteHost) { return false }
+            return !darkPreset.isDarkScheme || !dark.isKnownNativeDarkHostIfCached(siteHost)
         }()
         let darkKey = needsDarkDetector ? "1:\(darkBehavior.rawValue):\(darkPreset.rawValue)" : "0"
         let activeSeed = effectiveFingerprintSeed ?? ""
         let maskScreen = FingerprintShieldEngine.shared.maskFoldableScreen ? "1" : "0"
         let hasDefuser = (effective && blocker.hasEnabledAntiAdblockSubscription) ? "1" : "0"
-        let scriptletKey = effective ? blocker.scriptletCacheKey(forHost: h) : ""
+        let cosmeticTier: CleanroomContentBlocker.CosmeticTier = effective
+            ? blocker.cosmeticTier(forHost: ruleHost)
+            : .none
+        let scriptletKey = effective ? blocker.scriptletCacheKey(forHost: ruleHost, tier: cosmeticTier) : ""
         return "\(effective ? "1" : "0")|\(ua)|\(darkKey)|\(activeSeed)|\(maskScreen)|\(hasDefuser)|\(scriptletKey)"
     }
 
     private func recordAppliedBlockerState(forHost host: String?, shieldEnabled: Bool) {
-        let blocker = CleanroomContentBlocker.shared
-        let normalized = blocker.normalizeBypassHost(host)
-        let effective = resolvedEffectiveShield(forHost: normalized, globalEnabled: shieldEnabled)
-        lastInstalledScriptSignature = computeScriptSignature(forHost: normalized, shieldEnabled: shieldEnabled)
+        let blocker = contentBlocker
+        let siteHost = blocker.normalizeSiteRuleHost(host)
+        let ruleHost = blocker.normalizeRuleMatchHost(host)
+        let shieldTier = resolvedEffectiveShieldTier(forHost: siteHost, globalEnabled: shieldEnabled)
+        let effective = shieldTier.isEnabled
+        lastInstalledScriptSignature = computeScriptSignature(forHost: ruleHost, shieldEnabled: shieldEnabled)
         lastAppliedEffectiveShield = effective
-        lastAttachedRuleListGeneration = (effective && !blocker.compiledLists.isEmpty) ? blocker.compiledListsGeneration : nil
+        lastAppliedShieldTier = shieldTier
+        if effective && hasCompiledRuleLists(blocker) {
+            let tier = blocker.cosmeticTier(forHost: ruleHost)
+            lastAttachedRuleListGeneration = blocker.compiledListsGeneration
+            lastAttachedUserRuleListGeneration = blocker.userRuleListGeneration
+            lastAppliedCosmeticTier = tier
+            attachedNetworkLists = blocker.compiledNetworkLists.isEmpty && blocker.compiledGenericCosmeticLists.isEmpty
+                && blocker.compiledSpecificCosmeticLists.isEmpty && blocker.compiledUserRuleList == nil
+                ? blocker.compiledLists
+                : blocker.compiledNetworkLists
+            attachedGenericCosmeticLists = (tier == .full || tier == .genericOnly) ? blocker.compiledGenericCosmeticLists : []
+            attachedSpecificCosmeticLists = (tier == .full || tier == .specificOnly) ? blocker.compiledSpecificCosmeticLists : []
+            attachedUserRuleList = blocker.compiledUserRuleList
+        } else {
+            clearTrackedRuleLists()
+        }
     }
 
     /// Synchronizes user scripts and `WKContentRuleList` attachment independently before a main-frame
-    /// navigation begins. Never re-IPCs the 112k-rule `WKContentRuleList` or tears down `WKUserScript`s
-    /// unless the effective rule generation or effective script inputs actually changed.
-    private func syncContentBlockerForHostNavigation(_ targetHost: String?) {
+    /// navigation begins. Never re-IPCs network `WKContentRuleList` shards or tears down `WKUserScript`s
+    /// unless effective inputs changed; `$generichide`/`$elemhide`/`$specifichide` transitions surgically
+    /// add/remove ONLY the tiny cosmetic rule lists.
+    internal func syncContentBlockerForHostNavigation(_ targetHost: String?) {
         guard let wv = backingWebView else { return }
-        let blocker = CleanroomContentBlocker.shared
-        let normalized = blocker.normalizeBypassHost(targetHost)
-        let effective = resolvedEffectiveShield(forHost: normalized, globalEnabled: isShieldEnabled)
-        let sig = computeScriptSignature(forHost: normalized, shieldEnabled: isShieldEnabled)
+        let blocker = contentBlocker
+        let siteHost = blocker.normalizeSiteRuleHost(targetHost)
+        let ruleHost = blocker.normalizeRuleMatchHost(targetHost)
+        let shieldTier = resolvedEffectiveShieldTier(forHost: siteHost, globalEnabled: isShieldEnabled)
+        let effective = shieldTier.isEnabled
+        let targetTier: CleanroomContentBlocker.CosmeticTier = effective
+            ? blocker.cosmeticTier(forHost: ruleHost)
+            : .none
+        let sig = computeScriptSignature(forHost: ruleHost, shieldEnabled: isShieldEnabled)
 
         let controller = wv.configuration.userContentController
         let scriptsNeedUpdate = (sig != lastInstalledScriptSignature)
-        let ruleListsNeedUpdate: Bool = {
-            if effective != lastAppliedEffectiveShield {
-                return true
-            }
-            if effective, !blocker.compiledLists.isEmpty, lastAttachedRuleListGeneration != blocker.compiledListsGeneration {
-                return true
-            }
-            return false
-        }()
-
         let effectiveDarkForHost = resolvedAutoDarkMode(
             global: CleanroomBrowserStore.persistedAutoWebPageDarkMode,
-            forHost: normalized
+            forHost: siteHost
         )
         applyWebViewInterfaceStyle(on: wv, effectiveDarkEnabled: effectiveDarkForHost)
+        lastAppliedShieldTier = shieldTier
 
         if scriptsNeedUpdate {
             lastInstalledScriptSignature = sig
             let activeSeed = effectiveFingerprintSeed
             let effectiveUA = resolvedUserAgentProfile(
                 global: effectiveProfileUserAgent,
-                forHost: normalized
+                forHost: siteHost
             )
 
             blocker.installUserScripts(
                 on: controller,
                 shieldEnabled: effective,
-                forHost: normalized,
+                forHost: ruleHost,
                 includeFingerprintShield: activeSeed != nil,
                 fingerprintSeedOverride: activeSeed,
                 userAgentProfileOverride: effectiveUA,
-                autoWebPageDarkModeOverride: effectiveDarkForHost
+                autoWebPageDarkModeOverride: effectiveDarkForHost,
+                cosmeticTierOverride: effective ? targetTier : nil
             )
         } else {
-            blocker.pruneSubframeScriptletsIfMainHostChanged(to: normalized, on: controller)
+            blocker.pruneSubframeScriptletsIfMainHostChanged(to: ruleHost, on: controller)
         }
 
-        if ruleListsNeedUpdate {
-            lastAppliedEffectiveShield = effective
-            controller.removeAllContentRuleLists()
-            if effective {
-                if !blocker.compiledLists.isEmpty {
-                    for list in blocker.compiledLists {
-                        controller.add(list)
-                    }
-                    lastAttachedRuleListGeneration = blocker.compiledListsGeneration
-                } else {
-                    lastAttachedRuleListGeneration = nil
-                    Task { @MainActor [weak self] in
-                        guard let self, self.backingWebView === wv else { return }
-                        let restored = await CleanroomContentBlocker.shared.fastRestoreCachedListsIfAvailable()
-                        guard self.backingWebView === wv, !restored.isEmpty else { return }
-                        self.syncContentBlockerForHostNavigation(self.activeNavigationHost)
-                    }
-                }
-            } else {
-                lastAttachedRuleListGeneration = nil
+        if !effective {
+            if lastAppliedEffectiveShield != false || !attachedNetworkLists.isEmpty
+                || !attachedGenericCosmeticLists.isEmpty || !attachedSpecificCosmeticLists.isEmpty
+                || attachedUserRuleList != nil {
+                controller.removeAllContentRuleLists()
             }
+            lastAppliedEffectiveShield = false
+            clearTrackedRuleLists()
+            blocker.noteControllerRuleListState(controller, enabled: false, generation: nil, tier: nil)
+            return
+        }
+
+        let listsAvailable = hasCompiledRuleLists(blocker)
+        if !listsAvailable {
+            if lastAppliedEffectiveShield != true || !attachedNetworkLists.isEmpty
+                || !attachedGenericCosmeticLists.isEmpty || !attachedSpecificCosmeticLists.isEmpty
+                || attachedUserRuleList != nil {
+                controller.removeAllContentRuleLists()
+            }
+            lastAppliedEffectiveShield = true
+            clearTrackedRuleLists()
+            blocker.noteControllerRuleListState(controller, enabled: false, generation: nil, tier: nil)
+            Task { @MainActor [weak self] in
+                guard let self, self.backingWebView === wv else { return }
+                let restored = await self.contentBlocker.fastRestoreCachedListsIfAvailable()
+                guard self.backingWebView === wv, (!restored.isEmpty || self.hasCompiledRuleLists(self.contentBlocker)) else { return }
+                self.syncContentBlockerForHostNavigation(self.activeRuleMatchHost)
+            }
+            return
+        }
+
+        let needsFullRuleListAttach = (lastAppliedEffectiveShield != true)
+            || (lastAttachedRuleListGeneration != blocker.compiledListsGeneration)
+
+        if needsFullRuleListAttach {
+            lastAppliedEffectiveShield = true
+            controller.removeAllContentRuleLists()
+            attachFullRuleListBuckets(on: controller, tier: targetTier, blocker: blocker)
+            lastAttachedRuleListGeneration = blocker.compiledListsGeneration
+            lastAttachedUserRuleListGeneration = blocker.userRuleListGeneration
+            lastAppliedCosmeticTier = targetTier
+            blocker.noteControllerRuleListState(
+                controller,
+                enabled: true,
+                generation: blocker.compiledListsGeneration,
+                tier: targetTier
+            )
+            return
+        }
+
+        // Fast surgical cosmetic / user-rule delta swap: leave `compiledNetworkLists` & `WKUserScript`s untouched.
+        var didMutateRuleLists = false
+        if lastAttachedUserRuleListGeneration != blocker.userRuleListGeneration
+            || attachedUserRuleList !== blocker.compiledUserRuleList {
+            if let oldUser = attachedUserRuleList {
+                controller.remove(oldUser)
+            }
+            if let newUser = blocker.compiledUserRuleList {
+                controller.add(newUser)
+            }
+            attachedUserRuleList = blocker.compiledUserRuleList
+            lastAttachedUserRuleListGeneration = blocker.userRuleListGeneration
+            didMutateRuleLists = true
+        }
+
+        if targetTier != lastAppliedCosmeticTier {
+            let wantGeneric = (targetTier == .full || targetTier == .genericOnly)
+            let wantSpecific = (targetTier == .full || targetTier == .specificOnly)
+
+            if wantGeneric && attachedGenericCosmeticLists.isEmpty && !blocker.compiledGenericCosmeticLists.isEmpty {
+                for list in blocker.compiledGenericCosmeticLists {
+                    controller.add(list)
+                }
+                attachedGenericCosmeticLists = blocker.compiledGenericCosmeticLists
+            } else if !wantGeneric && !attachedGenericCosmeticLists.isEmpty {
+                for list in attachedGenericCosmeticLists {
+                    controller.remove(list)
+                }
+                attachedGenericCosmeticLists = []
+            }
+
+            if wantSpecific && attachedSpecificCosmeticLists.isEmpty && !blocker.compiledSpecificCosmeticLists.isEmpty {
+                for list in blocker.compiledSpecificCosmeticLists {
+                    controller.add(list)
+                }
+                attachedSpecificCosmeticLists = blocker.compiledSpecificCosmeticLists
+            } else if !wantSpecific && !attachedSpecificCosmeticLists.isEmpty {
+                for list in attachedSpecificCosmeticLists {
+                    controller.remove(list)
+                }
+                attachedSpecificCosmeticLists = []
+            }
+
+            lastAppliedCosmeticTier = targetTier
+            didMutateRuleLists = true
+        }
+
+        if didMutateRuleLists {
+            blocker.noteControllerRuleListState(
+                controller,
+                enabled: true,
+                generation: blocker.compiledListsGeneration,
+                tier: targetTier
+            )
         }
     }
 
@@ -1930,30 +2657,66 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
         guard isShieldEnabled != enabled else { return }
         isShieldEnabled = enabled
         guard let wv = backingWebView else { return }
-        let host = activeNavigationHost
-        let effectiveShield = resolvedEffectiveShield(forHost: host, globalEnabled: enabled)
+        let siteHost = activeNavigationHost
+        let ruleHost = activeRuleMatchHost ?? siteHost
+        let effectiveShield = resolvedEffectiveShield(forHost: siteHost, globalEnabled: enabled)
         let controller = wv.configuration.userContentController
-        recordAppliedBlockerState(forHost: host, shieldEnabled: enabled)
+        recordAppliedBlockerState(forHost: ruleHost, shieldEnabled: enabled)
+        shieldApplyToken &+= 1
+        let token = shieldApplyToken
+        let startNavGen = navigationGeneration
         Task { @MainActor [weak self] in
-            await CleanroomContentBlocker.shared.apply(enabled: effectiveShield, to: controller, forHost: host)
-            self?.backingWebView?.reload()
+            guard let self, self.shieldApplyToken == token, self.backingWebView === wv else { return }
+            await self.contentBlocker.apply(enabled: effectiveShield, to: controller, forHost: ruleHost)
+            guard self.shieldApplyToken == token, self.backingWebView === wv else {
+                if self.backingWebView === wv {
+                    self.lastAppliedEffectiveShield = nil
+                    self.lastInstalledScriptSignature = nil
+                    self.syncContentBlockerForHostNavigation(self.activeRuleMatchHost)
+                }
+                return
+            }
+            self.recordAppliedBlockerState(forHost: ruleHost, shieldEnabled: self.isShieldEnabled)
+            if self.navigationGeneration == startNavGen {
+                wv.reload()
+            }
         }
     }
 
     /// Re-evaluates per-site shield rules (`WKContentRuleList` + host scriptlets) for the current host
-    /// and reloads when the effective shield decision changed.
+    /// and reloads when the effective on/off shield decision changed (switching Standard <-> Aggressive
+    /// takes effect immediately without forcing a page reload).
     public func syncShieldRulesForCurrentHost(reloadIfChanged: Bool = true) {
         guard let wv = backingWebView else { return }
-        let host = activeNavigationHost
-        let effectiveShield = resolvedEffectiveShield(forHost: host, globalEnabled: isShieldEnabled)
-        let changed = (lastAppliedEffectiveShield != effectiveShield)
-        guard changed else { return }
+        let siteHost = activeNavigationHost
+        let ruleHost = activeRuleMatchHost ?? siteHost
+        let nextTier = resolvedEffectiveShieldTier(forHost: siteHost, globalEnabled: isShieldEnabled)
+        let effectiveShield = nextTier.isEnabled
+        let enabledChanged = (lastAppliedEffectiveShield != effectiveShield)
+        lastAppliedShieldTier = nextTier
+        guard enabledChanged else { return }
         let controller = wv.configuration.userContentController
-        recordAppliedBlockerState(forHost: host, shieldEnabled: isShieldEnabled)
+        recordAppliedBlockerState(forHost: ruleHost, shieldEnabled: isShieldEnabled)
+        shieldApplyToken &+= 1
+        let token = shieldApplyToken
+        let startNavGen = navigationGeneration
         Task { @MainActor [weak self] in
-            await CleanroomContentBlocker.shared.apply(enabled: effectiveShield, to: controller, forHost: host)
-            if reloadIfChanged, let self, !self.currentURLString.isEmpty, self.deferredRestoreURLString == nil {
-                self.backingWebView?.reload()
+            guard let self, self.shieldApplyToken == token, self.backingWebView === wv else { return }
+            await self.contentBlocker.apply(enabled: effectiveShield, to: controller, forHost: ruleHost)
+            guard self.shieldApplyToken == token, self.backingWebView === wv else {
+                if self.backingWebView === wv {
+                    self.lastAppliedEffectiveShield = nil
+                    self.lastInstalledScriptSignature = nil
+                    self.syncContentBlockerForHostNavigation(self.activeRuleMatchHost)
+                }
+                return
+            }
+            self.recordAppliedBlockerState(forHost: ruleHost, shieldEnabled: self.isShieldEnabled)
+            if reloadIfChanged,
+               self.navigationGeneration == startNavGen,
+               !self.currentURLString.isEmpty,
+               self.deferredRestoreURLString == nil {
+                wv.reload()
             }
         }
     }
@@ -2042,13 +2805,14 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
         } else {
             wv.customUserAgent = effectiveProfile.userAgentString
         }
-        let host = activeNavigationHost
-        let effectiveShield = resolvedEffectiveShield(forHost: host, globalEnabled: isShieldEnabled)
-        recordAppliedBlockerState(forHost: host, shieldEnabled: isShieldEnabled)
-        CleanroomContentBlocker.shared.installUserScripts(
+        let siteHost = activeNavigationHost
+        let ruleHost = activeRuleMatchHost ?? siteHost
+        let effectiveShield = resolvedEffectiveShield(forHost: siteHost, globalEnabled: isShieldEnabled)
+        recordAppliedBlockerState(forHost: ruleHost, shieldEnabled: isShieldEnabled)
+        contentBlocker.installUserScripts(
             on: wv.configuration.userContentController,
             shieldEnabled: effectiveShield,
-            forHost: host,
+            forHost: ruleHost,
             includeFingerprintShield: activeSeed != nil,
             fingerprintSeedOverride: activeSeed,
             userAgentProfileOverride: effectiveProfile
@@ -2112,13 +2876,14 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
         applyWebViewInterfaceStyle(on: wv, effectiveDarkEnabled: effectiveEnabled)
 
         let host = activeNavigationHost
+        let ruleHost = activeRuleMatchHost ?? host
         let effectiveShield = resolvedEffectiveShield(forHost: host, globalEnabled: isShieldEnabled)
-        recordAppliedBlockerState(forHost: host, shieldEnabled: isShieldEnabled)
+        recordAppliedBlockerState(forHost: ruleHost, shieldEnabled: isShieldEnabled)
         let activeSeed = effectiveFingerprintSeed
-        CleanroomContentBlocker.shared.installUserScripts(
+        contentBlocker.installUserScripts(
             on: wv.configuration.userContentController,
             shieldEnabled: effectiveShield,
-            forHost: host,
+            forHost: ruleHost,
             includeFingerprintShield: activeSeed != nil,
             fingerprintSeedOverride: activeSeed,
             autoWebPageDarkModeOverride: effectiveEnabled
@@ -2184,9 +2949,13 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
 
     // MARK: - Tab Lifecycle, Hibernation & Navigation
 
-    /// Stages a persisted background tab URL without allocating a `WKWebView` or spawning network/JS work
-    /// until the user actually switches to this tab (`hydrateDeferredURLIfNeeded`).
-    public func stageDeferredRestore(urlString: String, title: String) {
+    /// Stages a persisted or deferred background tab URL (and optional serialized `interactionState`)
+    /// without allocating a `WKWebView` or spawning network/JS work until activated (`hydrateDeferredURLIfNeeded`).
+    public func stageDeferredRestore(
+        urlString: String,
+        title: String,
+        interactionStateData: Data? = nil
+    ) {
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         currentURLString = trimmed
@@ -2194,17 +2963,40 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
             pageTitle = title
         }
         deferredRestoreURLString = trimmed
+        if let data = interactionStateData, !data.isEmpty {
+            savedInteractionState = data
+        }
     }
 
-    /// Loads the deferred URL on first tab activation (true Lazy Tab Hydration) or restores a hibernated tab.
+    /// Loads the deferred URL on first tab activation (true Lazy Tab Hydration) or restores a hibernated tab
+    /// from its captured `interactionState` (falling back cleanly to URL load if `interactionState` is empty/stale).
     public func hydrateDeferredURLIfNeeded() {
-        if let pending = deferredRestoreURLString {
+        // Never overwrite an active native PDF tab with an underlying webpage reload.
+        guard activePDF == nil else { return }
+        resolveLazyInteractionStateIfNeeded()
+        let hadSavedState = (savedInteractionState != nil)
+        let pendingURL = deferredRestoreURLString
+        if hadSavedState {
             deferredRestoreURLString = nil
-            load(urlString: pending, clearPreviousStreams: true)
+            let wv = ensureWebView()
+            if !isPendingAsyncInteractionStateRestore && wv.backForwardList.currentItem == nil && !wv.isLoading {
+                let fallback = pendingURL ?? currentURLString
+                if !fallback.isEmpty {
+                    load(urlString: fallback, clearPreviousStreams: true)
+                }
+            }
             return
         }
-        if isHibernated || savedInteractionState != nil {
-            _ = ensureWebView()
+        if let pendingURL {
+            deferredRestoreURLString = nil
+            load(urlString: pendingURL, clearPreviousStreams: true)
+            return
+        }
+        if isHibernated {
+            let wv = ensureWebView()
+            if !isPendingAsyncInteractionStateRestore && wv.backForwardList.currentItem == nil && !wv.isLoading && !currentURLString.isEmpty {
+                load(urlString: currentURLString, clearPreviousStreams: true)
+            }
         }
     }
 
@@ -2213,20 +3005,44 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
     /// Restores seamlessly when `ensureWebView()` / `hydrateDeferredURLIfNeeded()` is called on re-activation.
     public func hibernateWebView() {
         cancelPendingDialogsAndChallenges()
+        cancelElementPicker()
         lastBlockedPopupURL = nil
         guard let wv = backingWebView else { return }
-        if activePDF == nil {
-            if let liveURL = wv.url?.absoluteString, !liveURL.isEmpty {
-                currentURLString = liveURL
-            }
-            if let liveTitle = wv.title, !liveTitle.isEmpty {
-                pageTitle = liveTitle
-            }
-            canGoBack = wv.canGoBack
-            canGoForward = wv.canGoForward
+        // Sniffed candidates, cached manifests, and frame handles belong to the live document; a woken tab
+        // reloads and re-sniffs, so drop them instead of pinning per-tab media state while asleep.
+        mediaCapture.clear()
+        if activePDF != nil {
+            // Reclaim any invisible underlying WebView behind a PDF tab without marking the PDF tab hibernated
+            // or scheduling a webpage reload that would dismiss the open PDF on return.
+            detachWebViewResources(wv)
+            isHibernated = false
+            return
         }
+        let liveURLString = wv.url?.absoluteString ?? ""
+        if !liveURLString.isEmpty {
+            currentURLString = liveURLString
+        }
+        if let liveTitle = wv.title, !liveTitle.isEmpty {
+            pageTitle = liveTitle
+        }
+        canGoBack = wv.canGoBack
+        canGoForward = wv.canGoForward
         if !currentURLString.isEmpty {
-            savedInteractionState = wv.interactionState
+            if !liveURLString.isEmpty {
+                // Bound RAM held per hibernated tab: oversized back/forward stacks (beyond what SQLite would
+                // persist anyway) fall back to a clean URL reload on wake instead of pinning megabytes.
+                let liveState = wv.interactionState
+                if ((liveState as? Data)?.count ?? 0) <= Self.maxRetainedInteractionStateBytes {
+                    savedInteractionState = liveState
+                } else {
+                    savedInteractionState = nil
+                    deferredRestoreURLString = currentURLString
+                }
+            } else {
+                // Provisional load had not committed a document yet; fall back to clean deferred URL load on wake.
+                savedInteractionState = nil
+                deferredRestoreURLString = currentURLString
+            }
         }
         detachWebViewResources(wv)
         isHibernated = !currentURLString.isEmpty
@@ -2251,6 +3067,12 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
         previewSnapshot = nil
         lastLoadError = nil
         lastBlockedPopupURL = nil
+        lastClickGestureAudit = nil
+        cancelElementPicker()
+        pageShieldStats = PageShieldStats()
+        clearPopupQuarantine()
+        pendingExplicitLoadURL = nil
+        recentSanitizedNavigation = nil
         approvedLANTrustCertHashes.removeAll()
         isHibernated = false
         isSecureConnection = false
@@ -2266,8 +3088,13 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
         onShareURL = nil
         onCreateChildWebViewTab = nil
         onRequestCloseSelf = nil
+        onWebContentProcessTerminated = nil
         onRotateProfileFingerprintSeed = nil
         onUpdateSiteRule = nil
+        lastDeactivatedAt = nil
+        lastWebContentCrashRecoveryAt = nil
+        wasLoadedInBackgroundWithoutActivation = false
+        lastKnownHasAudibleMedia = false
     }
 
     private func cancelPendingDialogsAndChallenges() {
@@ -2304,12 +3131,16 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
     }
 
     private func detachWebViewResources(_ wv: WKWebView) {
+        interactionStateRestoreGeneration &+= 1
+        isPendingAsyncInteractionStateRestore = false
         cancelPendingDialogsAndChallenges()
+        mediaCapture.detachWebView()
         wv.setAllMediaPlaybackSuspended(true)
         wv.stopLoading()
         wv.removeFromSuperview()
         wv.navigationDelegate = nil
         wv.uiDelegate = nil
+        loadingObservation = nil
         progressObservation = nil
         titleObservation = nil
         urlObservation = nil
@@ -2319,10 +3150,22 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
         themeColorObservation = nil
         secureContentObservation = nil
         let controller = wv.configuration.userContentController
+        shieldApplyToken &+= 1
         controller.removeAllUserScripts()
         controller.removeAllContentRuleLists()
+        contentBlocker.noteControllerRuleListState(controller, enabled: false, generation: nil, tier: nil)
         controller.removeScriptMessageHandler(forName: BrowserInjectedScripts.snifferMessageHandlerName)
         controller.removeScriptMessageHandler(forName: DarkReaderEngine.fetchMessageHandlerName, contentWorld: .page)
+        controller.removeScriptMessageHandler(forName: BrowserInjectedScripts.clientBridgeMessageHandlerName, contentWorld: .defaultClient)
+        #if targetEnvironment(macCatalyst)
+        if let interaction = macContextMenuInteraction, let hostView = macContextMenuHostView {
+            hostView.removeInteraction(interaction)
+        }
+        macContextMenuInteraction = nil
+        macContextMenuHostView = nil
+        macContextMenuBridge = nil
+        macHoverContextHit = nil
+        #endif
         backingWebView = nil
         hasLiveWebView = false
         isLoading = false
@@ -2331,11 +3174,23 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
         isCapturingSnapshot = false
         lastInstalledScriptSignature = nil
         lastAppliedEffectiveShield = nil
-        lastAttachedRuleListGeneration = nil
+        lastAppliedShieldTier = nil
+        clearTrackedRuleLists()
+        lastClickGestureAudit = nil
+        activeElementPickerMode = nil
+        elementPickerState = nil
+        clearPopupQuarantine()
+        pendingExplicitLoadURL = nil
+        recentSanitizedNavigation = nil
         lastAppliedUserAgentProfile = nil
         lastAppliedAutoDarkMode = nil
         lastAppliedDarkConfigKey = nil
+        darkFetchInFlightCount = 0
+        darkFetchNavigationCount = 0
+        darkFetchSessionGeneration &+= 1
         lastKnownMediaPlaybackState = .none
+        lastKnownHasAudibleMedia = false
+        wasLoadedInBackgroundWithoutActivation = false
     }
 
     nonisolated private static let nonTLDFileExtensions: Set<String> = [
@@ -2521,6 +3376,9 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
 
         deferredRestoreURLString = nil
         savedInteractionState = nil
+        interactionStateRestoreGeneration &+= 1
+        isPendingAsyncInteractionStateRestore = false
+        isHibernated = false
         lastLoadError = nil
         lastBlockedPopupURL = nil
 
@@ -2530,18 +3388,20 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
             searchEngine: searchConfig?.0 ?? BrowserSearchEngine.persistedCurrent,
             customSearchTemplate: searchConfig?.1
         ) else { return }
-        let wv = ensureWebView()
+        let targetHost = url.host()
+        let wv = ensureWebView(initialHost: targetHost)
 
         if clearPreviousStreams, url.absoluteString != currentURLString {
             mediaCapture.resetForMainFrameNavigation(to: url)
+            resetPageShieldStats(forHost: url.host())
         } else {
             mediaCapture.stageYouTubeURLIfApplicable(url)
         }
+        cancelElementPicker()
         lastCommittedDocumentKey = Self.documentKey(for: url)
         currentURLString = url.absoluteString
 
         // Apply per-site UA & zoom before initiating load
-        let targetHost = url.host()
         let effectiveUA = resolvedUserAgentProfile(
             global: effectiveProfileUserAgent,
             forHost: targetHost
@@ -2552,24 +3412,34 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
         applyPageZoom(resolvedPageZoom(forHost: targetHost))
         syncContentBlockerForHostNavigation(targetHost)
 
-        let blocker = CleanroomContentBlocker.shared
+        let blocker = contentBlocker
         let effectiveShield = resolvedEffectiveShield(
             forHost: targetHost,
             globalEnabled: isShieldEnabled
         )
+        pendingExplicitLoadURL = url
+        navigationGeneration &+= 1
+        if let recent = recentSanitizedNavigation,
+           recent.original != url.absoluteString,
+           recent.sanitized != url.absoluteString {
+            recentSanitizedNavigation = nil
+        }
+        isLoading = true
         // Fast synchronous load path whenever content-blocker bytecode is already warm (or shield is off):
         // starts DNS/TLS immediately with zero Task hop. On cold start, await ONLY the ~5–15 ms cached
         // bytecode mmap (never a multi-second recompile or 12-file staleness probe).
-        if !effectiveShield || !blocker.compiledLists.isEmpty {
+        if !effectiveShield || hasCompiledRuleLists(blocker) {
             wv.load(URLRequest(url: url))
             return
         }
 
         Task { @MainActor [weak self] in
             guard let self, let liveWV = self.backingWebView, liveWV === wv else { return }
-            _ = await CleanroomContentBlocker.shared.fastRestoreCachedListsIfAvailable()
+            _ = await self.contentBlocker.fastRestoreCachedListsIfAvailable()
             guard self.backingWebView === liveWV else { return }
             self.syncContentBlockerForHostNavigation(targetHost)
+            self.pendingExplicitLoadURL = url
+            self.isLoading = true
             liveWV.load(URLRequest(url: url))
         }
     }
@@ -2640,35 +3510,208 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
 
     // MARK: - Script Message Dispatch
 
+    private static func effectivePort(for scheme: String, explicitPort: Int?) -> Int? {
+        if let explicitPort, explicitPort > 0 { return explicitPort }
+        switch scheme {
+        case "http": return 80
+        case "https": return 443
+        default: return nil
+        }
+    }
+
+    private static func normalizedOriginHost(_ rawHost: String?) -> String {
+        guard var host = rawHost?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !host.isEmpty else {
+            return ""
+        }
+        if host.hasPrefix("[") && host.hasSuffix("]") {
+            host = String(host.dropFirst().dropLast())
+        }
+        while host.hasSuffix(".") {
+            host.removeLast()
+        }
+        return host
+    }
+
+    private static func urlMatchesSecurityOrigin(_ url: URL, origin: WKSecurityOrigin) -> Bool {
+        guard let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              origin.protocol.lowercased() == scheme,
+              let urlHost = url.host(percentEncoded: false) else {
+            return false
+        }
+        let normURLHost = normalizedOriginHost(urlHost)
+        let normOriginHost = normalizedOriginHost(origin.host)
+        guard !normURLHost.isEmpty, normURLHost == normOriginHost else {
+            return false
+        }
+        let urlPort = effectivePort(for: scheme, explicitPort: url.port)
+        let originPort = effectivePort(for: scheme, explicitPort: origin.port)
+        return urlPort != nil && urlPort == originPort
+    }
+
+    private static func originURL(from origin: WKSecurityOrigin) -> URL? {
+        let scheme = origin.protocol.lowercased()
+        guard scheme == "http" || scheme == "https" else { return nil }
+        let host = normalizedOriginHost(origin.host)
+        guard !host.isEmpty else { return nil }
+        let defaultPort = (scheme == "http") ? 80 : 443
+        if host.contains(":") {
+            // IPv6 literal: construct directly to avoid URLComponents host-bracket inconsistencies across OS versions.
+            let portSuffix = (origin.port > 0 && origin.port != defaultPort) ? ":\(origin.port)" : ""
+            return URL(string: "\(scheme)://[\(host)]\(portSuffix)")
+        }
+        var components = URLComponents()
+        components.scheme = scheme
+        components.host = host
+        if origin.port > 0 && origin.port != defaultPort {
+            components.port = origin.port
+        }
+        return components.url
+    }
+
+    private func isAutoDarkActiveAndAllowedForCurrentPage() -> Bool {
+        let host = activeNavigationHost
+        let enabled = resolvedAutoDarkMode(
+            global: CleanroomBrowserStore.persistedAutoWebPageDarkMode,
+            forHost: host
+        )
+        guard enabled else { return false }
+        if let host,
+           !host.isEmpty,
+           siteRuleProvider?(host)?.darkMode != 1,
+           (profileID == nil || profileID == BrowserProfile.defaultID),
+           DarkReaderEngine.shared.isHostBypassed(host) {
+            return false
+        }
+        return true
+    }
+
+    fileprivate struct DarkFetchPermit: Sendable {
+        let allowed: Bool
+        let status: Int
+        let isPrivate: Bool
+        let sessionGeneration: UInt64
+    }
+
+    fileprivate func beginDarkStylesheetFetch() -> DarkFetchPermit {
+        guard isAutoDarkActiveAndAllowedForCurrentPage() else {
+            return DarkFetchPermit(
+                allowed: false,
+                status: 403,
+                isPrivate: isPrivate,
+                sessionGeneration: darkFetchSessionGeneration
+            )
+        }
+        guard darkFetchInFlightCount < Self.maxConcurrentDarkFetches,
+              darkFetchNavigationCount < Self.maxDarkFetchesPerNavigation else {
+            return DarkFetchPermit(
+                allowed: false,
+                status: 429,
+                isPrivate: isPrivate,
+                sessionGeneration: darkFetchSessionGeneration
+            )
+        }
+        darkFetchInFlightCount += 1
+        darkFetchNavigationCount += 1
+        return DarkFetchPermit(
+            allowed: true,
+            status: 200,
+            isPrivate: isPrivate,
+            sessionGeneration: darkFetchSessionGeneration
+        )
+    }
+
+    fileprivate func endDarkStylesheetFetch(sessionGeneration: UInt64) {
+        guard sessionGeneration == darkFetchSessionGeneration else { return }
+        darkFetchInFlightCount = max(0, darkFetchInFlightCount - 1)
+    }
+
     fileprivate func handleInterceptedPayload(_ body: [String: Any], frameInfo: WKFrameInfo? = nil) {
         if let frameInfo {
             mediaCapture.registerFrameInfo(frameInfo, reportedOrigin: body["origin"] as? String)
         }
 
         let hint = body["hint"] as? String
-        if hint == "spa-nav",
-           let navStr = body["url"] as? String,
-           let navURL = URL(string: navStr) {
-            currentURLString = navStr
+        if hint == "spa-nav" {
+            guard let frameInfo,
+                  frameInfo.isMainFrame,
+                  let navStr = body["url"] as? String,
+                  let navURL = URL(string: navStr),
+                  Self.urlMatchesSecurityOrigin(navURL, origin: frameInfo.securityOrigin) else {
+                return
+            }
+            currentURLString = navURL.absoluteString
+            if activeElementPickerMode != nil || elementPickerState != nil {
+                cancelElementPicker()
+            }
             mediaCapture.stageYouTubeURLIfApplicable(navURL)
             return
         }
 
-        if hint == "open-tab",
-           let targetStr = body["url"] as? String,
-           let targetURL = URL(string: targetStr),
-           let scheme = targetURL.scheme?.lowercased(),
-           (scheme == "http" || scheme == "https") {
+        if hint == "open-tab" {
+            guard let targetStr = body["url"] as? String,
+                  let targetURL = URL(string: targetStr),
+                  let scheme = targetURL.scheme?.lowercased(),
+                  (scheme == "http" || scheme == "https") else {
+                return
+            }
             if let last = lastOpenTabTimestamp, ContinuousClock.now - last < .milliseconds(350) {
                 return
             }
-            let refURL = (body["referer"] as? String).flatMap(URL.init(string:)) ?? backingWebView?.url
+            let frameRequestURL: URL? = {
+                guard let url = frameInfo?.request.url,
+                      let refScheme = url.scheme?.lowercased(),
+                      (refScheme == "http" || refScheme == "https") else {
+                    return nil
+                }
+                return url
+            }()
+            let refURL: URL? = frameRequestURL
+                ?? frameInfo.flatMap { Self.originURL(from: $0.securityOrigin) }
+                ?? (frameInfo?.isMainFrame == true ? backingWebView?.url : nil)
             let effectiveShield = resolvedEffectiveShield(
                 forHost: activeNavigationHost,
                 globalEnabled: isShieldEnabled
             )
-            if !effectiveShield || Self.sharesBaseDomain(targetURL, with: refURL) {
+            let isSameSite = Self.sharesBaseDomain(targetURL, with: refURL)
+            let isSubframe = (frameInfo?.isMainFrame == false)
+            if effectiveShield {
+                let popupDecision = contentBlocker.evaluatePopup(
+                    targetURL: targetURL,
+                    sourceURL: refURL,
+                    isThirdParty: !isSameSite
+                )
+                if popupDecision == .block {
+                    recordBlockedPopup(url: targetURL, showBanner: false)
+                    return
+                }
+                if isSubframe || !isSameSite {
+                    guard let audit = freshClickGestureAudit(),
+                          audit.isTrusted,
+                          !audit.isInvisibleOverlay else {
+                        recordBlockedPopup(url: targetURL, showBanner: true)
+                        return
+                    }
+                }
+                if popupDecision == .allow {
+                    lastOpenTabTimestamp = .now
+                    if isSubframe || !isSameSite {
+                        lastClickGestureAudit = nil
+                    }
+                    if let onOpenLinkInTab {
+                        onOpenLinkInTab(targetURL, isPrivate, true)
+                    } else {
+                        load(urlString: targetURL.absoluteString)
+                    }
+                    return
+                }
+            }
+            if !effectiveShield || isSameSite {
                 lastOpenTabTimestamp = .now
+                if effectiveShield && (isSubframe || !isSameSite) {
+                    lastClickGestureAudit = nil
+                }
                 // Do not eagerly snapshot on link taps; previews are captured lazily on tab deactivation or tab switcher open.
                 if let onOpenLinkInTab {
                     onOpenLinkInTab(targetURL, isPrivate, true)
@@ -2676,24 +3719,33 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
                     load(urlString: targetURL.absoluteString)
                 }
             } else {
-                blockedPopupCount += 1
-                lastBlockedPopupURL = targetURL
+                recordBlockedPopup(url: targetURL, showBanner: true)
             }
             return
         }
 
         if (body["kind"] as? String) == "dark-activate" {
+            guard isAutoDarkActiveAndAllowedForCurrentPage() else { return }
             let targetHost = frameInfo?.request.url?.host ?? activeNavigationHost
             let expectedTopHost = activeNavigationHost
             let targetFrame = frameInfo
             Task.detached(priority: .userInitiated) { [weak self] in
-                guard let activationJS = DarkReaderEngine.shared.makeActivationScript(forHost: targetHost) else { return }
+                let bootstrapJS = DarkReaderEngine.shared.staticRuntimeBootstrapScript
+                guard !bootstrapJS.isEmpty else { return }
+                let applyJS = DarkReaderEngine.shared.makeApplyDarkThemeScript(forHost: targetHost)
                 await MainActor.run {
-                    guard let self, let liveWV = self.backingWebView, self.activeNavigationHost == expectedTopHost else { return }
+                    guard let self,
+                          let liveWV = self.backingWebView,
+                          self.activeNavigationHost == expectedTopHost,
+                          self.isAutoDarkActiveAndAllowedForCurrentPage() else {
+                        return
+                    }
                     if let targetFrame {
-                        liveWV.evaluateJavaScript(activationJS, in: targetFrame, in: .page, completionHandler: nil)
+                        liveWV.evaluateJavaScript(bootstrapJS, in: targetFrame, in: .page, completionHandler: nil)
+                        liveWV.evaluateJavaScript(applyJS, in: targetFrame, in: .page, completionHandler: nil)
                     } else {
-                        liveWV.evaluateJavaScript(activationJS, completionHandler: nil)
+                        liveWV.evaluateJavaScript(bootstrapJS, completionHandler: nil)
+                        liveWV.evaluateJavaScript(applyJS, completionHandler: nil)
                     }
                 }
             }
@@ -2733,6 +3785,15 @@ extension CleanroomWebKitSession: WKNavigationDelegate, WKUIDelegate, WKDownload
     public func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         isLoading = true
         lastLoadError = nil
+        if isPasswordFieldFocused {
+            isPasswordFieldFocused = false
+        }
+        if !matchingSavedPasswords.isEmpty {
+            matchingSavedPasswords = []
+        }
+        #if targetEnvironment(macCatalyst)
+        macHoverContextHit = nil
+        #endif
         if activePDF == nil {
             updateSecureConnectionState(for: webView)
         }
@@ -2744,23 +3805,40 @@ extension CleanroomWebKitSession: WKNavigationDelegate, WKUIDelegate, WKDownload
         if activePDF != nil {
             dismissActivePDF(restoreUnderlyingWebMetadata: false)
         }
+        if activeElementPickerMode != nil || elementPickerState != nil {
+            cancelElementPicker()
+        }
         updateSecureConnectionState(for: webView)
 
         guard let committedURL = webView.url else { return }
         let committedDocKey = Self.documentKey(for: committedURL)
         if let lastKey = lastCommittedDocumentKey, lastKey != committedDocKey {
             mediaCapture.resetForMainFrameNavigation(to: committedURL)
+            resetPageShieldStats(forHost: committedURL.host())
+        } else if pageShieldStats == PageShieldStats() {
+            resetPageShieldStats(forHost: committedURL.host())
         }
         lastCommittedDocumentKey = committedDocKey
+        darkFetchNavigationCount = 0
 
-        let committedHost = CleanroomContentBlocker.shared.normalizeBypassHost(committedURL.host())
-        let effectiveZoom = resolvedPageZoom(forHost: committedHost)
+        if let offer = pendingPasswordSaveOffer {
+            let newHost = PasswordVaultUtilities.normalizedHost(from: committedURL.absoluteString)
+            if newHost != offer.siteHost {
+                pendingPasswordSaveOffer = nil
+            }
+        }
+
+        pendingExplicitLoadURL = nil
+        lastClickGestureAudit = nil
+        let rawCommittedHost = committedURL.host()
+        let committedSiteHost = contentBlocker.normalizeSiteRuleHost(rawCommittedHost)
+        let effectiveZoom = resolvedPageZoom(forHost: committedSiteHost)
         if abs(Double(webView.pageZoom) - effectiveZoom) > 0.001 || abs(pageZoom - effectiveZoom) > 0.001 {
             pageZoom = effectiveZoom
             webView.pageZoom = CGFloat(effectiveZoom)
         }
 
-        syncContentBlockerForHostNavigation(committedHost)
+        syncContentBlockerForHostNavigation(rawCommittedHost)
         syncEffectiveNavigationState()
     }
 
@@ -2772,6 +3850,13 @@ extension CleanroomWebKitSession: WKNavigationDelegate, WKUIDelegate, WKDownload
         guard activePDF == nil else {
             syncEffectiveNavigationState()
             return
+        }
+        if let url = webView.url, PasswordVaultUtilities.isSecureCredentialOrigin(url) {
+            refreshMatchingSavedPasswords(for: url)
+        } else {
+            if !matchingSavedPasswords.isEmpty {
+                matchingSavedPasswords = []
+            }
         }
         updateSecureConnectionState(for: webView)
         syncPageCanvasColor(from: webView)
@@ -2825,16 +3910,11 @@ extension CleanroomWebKitSession: WKNavigationDelegate, WKUIDelegate, WKDownload
         }
     }
 
-    private static func sharesBaseDomain(_ a: URL, with b: URL?) -> Bool {
-        guard let hostA = a.host()?.lowercased(),
-              let hostB = b?.host()?.lowercased() else {
+    internal static func sharesBaseDomain(_ a: URL, with b: URL?) -> Bool {
+        guard let hostA = a.host(), let hostB = b?.host() else {
             return false
         }
-        if hostA == hostB { return true }
-        let partsA = hostA.split(separator: ".")
-        let partsB = hostB.split(separator: ".")
-        guard partsA.count >= 2, partsB.count >= 2 else { return false }
-        return partsA.suffix(2) == partsB.suffix(2)
+        return DomainNormalizer.sharesRegistrableDomain(hostA, hostB)
     }
 
     nonisolated private static let trustedAuthPopupBaseDomains: Set<String> = [
@@ -2843,17 +3923,28 @@ extension CleanroomWebKitSession: WKNavigationDelegate, WKUIDelegate, WKDownload
         "login.microsoftonline.com",
         "login.live.com",
         "github.com",
+        "gitlab.com",
         "discord.com",
         "auth0.com",
         "okta.com",
+        "onelogin.com",
+        "duosecurity.com",
+        "cognito.amazonaws.com",
+        "cloudflareaccess.com",
         "checkout.stripe.com",
+        "js.stripe.com",
         "paypal.com",
         "oauth.reddit.com",
         "accounts.spotify.com",
         "id.twitch.tv",
         "facebook.com",
         "api.twitter.com",
-        "x.com"
+        "x.com",
+        "accounts.kakao.com",
+        "open.weixin.qq.com",
+        "passport.weibo.com",
+        "oauth.yandex.ru",
+        "login.yahoo.com"
     ]
 
     nonisolated private static func isTrustedAuthPopupHost(_ rawHost: String?) -> Bool {
@@ -2935,6 +4026,56 @@ extension CleanroomWebKitSession: WKNavigationDelegate, WKUIDelegate, WKDownload
         recordLoadErrorIfApplicable(error, webView: webView)
     }
 
+    public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        guard webView === backingWebView else { return }
+        if activePDF != nil {
+            // Underlying invisible WebView died while user views an open PDF: detach cleanly without
+            // setting hibernated/deferred reload flags that would wipe the PDF on return.
+            detachWebViewResources(webView)
+            isHibernated = false
+            return
+        }
+        let isActiveTab = onWebContentProcessTerminated?() ?? (webView.window != nil)
+        if !isActiveTab {
+            // Inactive background WebContent process terminated (Jetsam or crash): release the dead WebView
+            // cleanly and mark hibernated so activating the tab reloads cleanly instead of showing a blank pane.
+            if let liveURL = webView.url?.absoluteString, !liveURL.isEmpty {
+                currentURLString = liveURL
+            }
+            if let liveTitle = webView.title, !liveTitle.isEmpty {
+                pageTitle = liveTitle
+            }
+            detachWebViewResources(webView)
+            if !currentURLString.isEmpty {
+                if savedInteractionState == nil {
+                    deferredRestoreURLString = currentURLString
+                }
+                isHibernated = true
+            }
+            return
+        }
+
+        let now = Date()
+        if let lastRecovery = lastWebContentCrashRecoveryAt, now.timeIntervalSince(lastRecovery) < 15 {
+            isLoading = false
+            lastLoadError = WebLoadError(
+                urlString: webView.url?.absoluteString ?? currentURLString,
+                domain: WKError.errorDomain,
+                code: WKError.webContentProcessTerminated.rawValue,
+                localizedDescription: L("The web page process terminated unexpectedly. Reload to try again."),
+                isTLSFailure: false
+            )
+            return
+        }
+        lastWebContentCrashRecoveryAt = now
+        lastLoadError = nil
+        if webView.url != nil {
+            webView.reload()
+        } else if !currentURLString.isEmpty {
+            load(urlString: currentURLString)
+        }
+    }
+
     private func recordLoadErrorIfApplicable(_ error: Error, webView: WKWebView) {
         let nsError = error as NSError
         // Ignore navigation cancellations (`-999`) and WebKit FrameLoadInterrupted (`102`, download handoff) / plug-in (`204`).
@@ -2972,59 +4113,205 @@ extension CleanroomWebKitSession: WKNavigationDelegate, WKUIDelegate, WKDownload
         return false
     }
 
+    private func freshClickGestureAudit(maxAge: Duration = .milliseconds(800)) -> ClickGestureAudit? {
+        guard let audit = lastClickGestureAudit else { return nil }
+        guard ContinuousClock.now - audit.recordedAt <= maxAge else {
+            lastClickGestureAudit = nil
+            return nil
+        }
+        return audit
+    }
+
+    private func neutralizeLastHijackOverlay(in webView: WKWebView, frame: WKFrameInfo?) {
+        let js = "typeof window.__dysNeutralizeLastHijackOverlay === 'function' ? window.__dysNeutralizeLastHijackOverlay() : false;"
+        webView.evaluateJavaScript(js, in: frame, in: .defaultClient, completionHandler: nil)
+    }
+
+    private func openPermittedPopupTab(
+        configuration: WKWebViewConfiguration,
+        targetURL: URL,
+        navigationAction: WKNavigationAction,
+        isCommandOrMiddleClick: Bool
+    ) -> WKWebView? {
+        if isCommandOrMiddleClick, let onOpenLinkInTab {
+            let activateNewTab = navigationAction.modifierFlags.contains(.shift)
+            onOpenLinkInTab(targetURL, isPrivate, activateNewTab)
+            return nil
+        }
+        if let childWebView = onCreateChildWebViewTab?(configuration, targetURL) {
+            return childWebView
+        }
+        if let onOpenLinkInTab {
+            onOpenLinkInTab(targetURL, isPrivate, true)
+        } else {
+            load(urlString: targetURL.absoluteString)
+        }
+        return nil
+    }
+
     public func webView(
         _ webView: WKWebView,
         createWebViewWith configuration: WKWebViewConfiguration,
         for navigationAction: WKNavigationAction,
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
-        let effectiveShield = resolvedEffectiveShield(
+        let shieldTier = resolvedEffectiveShieldTier(
             forHost: activeNavigationHost,
             globalEnabled: isShieldEnabled
         )
+        let effectiveShield = shieldTier.isEnabled
+        let isAggressive = shieldTier.isAggressive
         let isExplicitGesture = navigationAction.navigationType == .linkActivated
             || navigationAction.navigationType == .formSubmitted
+        let sourceURL = webView.url ?? currentURL
+        let isFromSubframe = !navigationAction.sourceFrame.isMainFrame
+        let sourceFrameURL = navigationAction.sourceFrame.request.url
+        let audit = freshClickGestureAudit()
+        let overlayFrame: WKFrameInfo? = isFromSubframe ? navigationAction.sourceFrame : nil
 
         if let targetURL = navigationAction.request.url,
            let scheme = targetURL.scheme?.lowercased(),
            (scheme == "http" || scheme == "https") {
-            let isSameSite = Self.sharesBaseDomain(targetURL, with: webView.url)
+            let isSameSite = Self.sharesBaseDomain(targetURL, with: sourceURL)
+            let isThirdParty = !isSameSite
             let isKnownAuth = Self.isTrustedAuthPopupHost(targetURL.host())
+            let isCommandOrMiddleClick = navigationAction.navigationType == .linkActivated
+                && (navigationAction.modifierFlags.contains(.command) || navigationAction.buttonNumber.contains(.button(3)))
 
-            if !effectiveShield || isExplicitGesture || isSameSite || isKnownAuth {
-                let isCommandOrMiddleClick = navigationAction.navigationType == .linkActivated
-                    && (navigationAction.modifierFlags.contains(.command) || navigationAction.buttonNumber.contains(.button(3)))
-                if isCommandOrMiddleClick, let onOpenLinkInTab {
-                    let activateNewTab = navigationAction.modifierFlags.contains(.shift)
-                    onOpenLinkInTab(targetURL, isPrivate, activateNewTab)
+            if effectiveShield {
+                // Layer 1: Explicit `$popup` rule evaluation runs FIRST (before `isExplicitGesture` & `isSameSite`).
+                let popupDecision = contentBlocker.evaluatePopup(
+                    targetURL: targetURL,
+                    sourceURL: sourceURL,
+                    isThirdParty: isThirdParty
+                )
+                if popupDecision == .block {
+                    recordBlockedPopup(url: targetURL, showBanner: false)
+                    if isAggressive || audit?.isInvisibleOverlay == true {
+                        neutralizeLastHijackOverlay(in: webView, frame: overlayFrame)
+                        lastClickGestureAudit = nil
+                    }
                     return nil
                 }
-                if let childWebView = onCreateChildWebViewTab?(configuration, targetURL) {
-                    return childWebView
+                if popupDecision == .allow {
+                    return openPermittedPopupTab(
+                        configuration: configuration,
+                        targetURL: targetURL,
+                        navigationAction: navigationAction,
+                        isCommandOrMiddleClick: isCommandOrMiddleClick
+                    )
                 }
-                if let onOpenLinkInTab {
-                    onOpenLinkInTab(targetURL, isPrivate, true)
-                } else {
-                    load(urlString: targetURL.absoluteString)
+
+                // Layer 2: Block invisible/transparent click-hijack overlays or untrusted synthetic clicks
+                // even when WebKit classifies the action as `.linkActivated`, and neutralize ONLY the
+                // confirmed hijacking overlay after blocking. Surface the recovery banner so any rare
+                // heuristic false positive remains 1-tap recoverable.
+                if isThirdParty && !isKnownAuth && !isCommandOrMiddleClick,
+                   let audit {
+                    let isMismatchedLargeOverlay: Bool = {
+                        guard audit.areaRatio >= 0.35 else { return false }
+                        guard let hrefStr = audit.anchorHref,
+                              let anchorURL = URL(string: hrefStr) else {
+                            return true
+                        }
+                        return !Self.sharesBaseDomain(anchorURL, with: targetURL)
+                    }()
+                    if audit.isInvisibleOverlay || !audit.isTrusted || isMismatchedLargeOverlay {
+                        recordBlockedPopup(url: targetURL, showBanner: true)
+                        if isAggressive || audit.isInvisibleOverlay || isMismatchedLargeOverlay {
+                            neutralizeLastHijackOverlay(in: webView, frame: overlayFrame)
+                        }
+                        lastClickGestureAudit = nil
+                        return nil
+                    }
                 }
-                return nil
+
+                // Aggressive Mode: block cross-origin `target="_blank"` clicks whose clicked element lacks
+                // a matching visible anchor `href` pointing to the same registrable domain as `targetURL`.
+                if isAggressive && isThirdParty && !isKnownAuth && !isCommandOrMiddleClick {
+                    let hasMatchingVisibleAnchor: Bool = {
+                        guard let audit,
+                              !audit.isInvisibleOverlay,
+                              audit.isTrusted,
+                              let hrefStr = audit.anchorHref,
+                              let anchorURL = URL(string: hrefStr) else {
+                            return false
+                        }
+                        return Self.sharesBaseDomain(anchorURL, with: targetURL)
+                    }()
+                    if !hasMatchingVisibleAnchor {
+                        recordBlockedPopup(url: targetURL, showBanner: true)
+                        neutralizeLastHijackOverlay(in: webView, frame: overlayFrame)
+                        lastClickGestureAudit = nil
+                        return nil
+                    }
+                }
+
+                // Layer 3a: Block third-party subframe cross-origin popups unless trusted OAuth/SSO or Cmd/middle-click.
+                if isFromSubframe && isThirdParty && !isKnownAuth && !isCommandOrMiddleClick {
+                    let isThirdPartySubframe = sourceFrameURL.map { !Self.sharesBaseDomain($0, with: sourceURL) } ?? true
+                    if isThirdPartySubframe {
+                        recordBlockedPopup(url: targetURL, showBanner: true)
+                        return nil
+                    }
+                }
             }
 
-            blockedPopupCount += 1
-            lastBlockedPopupURL = targetURL
+            if !effectiveShield || isExplicitGesture || isSameSite || isKnownAuth || isCommandOrMiddleClick {
+                return openPermittedPopupTab(
+                    configuration: configuration,
+                    targetURL: targetURL,
+                    navigationAction: navigationAction,
+                    isCommandOrMiddleClick: isCommandOrMiddleClick
+                )
+            }
+
+            recordBlockedPopup(url: targetURL, showBanner: true)
+            if effectiveShield && isThirdParty {
+                // Safe no-op unless `.defaultClient` confirmed an invisible blanket overlay on this gesture;
+                // guards against WebKit sync `createNewPage` IPC arriving ahead of async `gestureAudit`.
+                neutralizeLastHijackOverlay(in: webView, frame: overlayFrame)
+                lastClickGestureAudit = nil
+            }
             return nil
         }
 
-        // `window.open('about:blank')` / deferred OAuth popup: permit when shield is disabled/bypassed or user-initiated.
+        // Layer 3b: `window.open('about:blank')` / deferred OAuth popup:
+        // - In Aggressive mode: block `about:blank` popups immediately instead of quarantining.
+        // - In Standard mode: permit when user-initiated without invisible overlay / third-party subframe,
+        //   and quarantine the child tab's first real `http(s)` redirect against `$popup` rules & popunders.
         let isBlankPopup = navigationAction.request.url == nil
             || navigationAction.request.url?.absoluteString.lowercased() == "about:blank"
-        if isBlankPopup && (!effectiveShield || isExplicitGesture) {
-            if let childWebView = onCreateChildWebViewTab?(configuration, nil) {
-                return childWebView
+        if isBlankPopup {
+            if isAggressive {
+                neutralizeLastHijackOverlay(in: webView, frame: overlayFrame)
+                lastClickGestureAudit = nil
+                recordBlockedPopup(url: nil, showBanner: false)
+                return nil
+            }
+            let blockedByOverlay = effectiveShield && (audit?.isInvisibleOverlay == true || audit?.isTrusted == false)
+            let blockedByThirdPartySubframe: Bool = {
+                guard effectiveShield, isFromSubframe else { return false }
+                return sourceFrameURL.map { !Self.sharesBaseDomain($0, with: sourceURL) } ?? true
+            }()
+            // WebKit (`javaScriptCanOpenWindowsAutomatically == false`) already enforces real user activation
+            // before invoking `createWebViewWith`, so `<button>`-triggered `window.open('about:blank')` flows
+            // (where `navigationType == .other`) enter child-tab quarantine cleanly in Standard mode.
+            if !effectiveShield || (!blockedByOverlay && !blockedByThirdPartySubframe) {
+                if let childWebView = onCreateChildWebViewTab?(configuration, nil) {
+                    if effectiveShield, let childSession = childWebView.navigationDelegate as? CleanroomWebKitSession {
+                        childSession.markAsPopupQuarantine(openerURL: sourceURL, openerSession: self)
+                    }
+                    return childWebView
+                }
+            }
+            if blockedByOverlay && audit?.isInvisibleOverlay == true {
+                neutralizeLastHijackOverlay(in: webView, frame: overlayFrame)
+                lastClickGestureAudit = nil
             }
         }
 
-        blockedPopupCount += 1
+        recordBlockedPopup(url: nil, showBanner: false)
         return nil
     }
 
@@ -3171,6 +4458,54 @@ extension CleanroomWebKitSession: WKNavigationDelegate, WKUIDelegate, WKDownload
         completionHandler(.performDefaultHandling, nil)
     }
 
+    private func sanitizedNavigationResultIfApplicable(
+        for targetURL: URL,
+        sourceURL: URL?,
+        navigationAction: WKNavigationAction
+    ) -> CleanroomContentBlocker.URLSanitizationResult? {
+        guard navigationAction.navigationType != .backForward,
+              navigationAction.navigationType != .formSubmitted,
+              navigationAction.navigationType != .formResubmitted else {
+            return nil
+        }
+        let method = (navigationAction.request.httpMethod ?? "GET").uppercased()
+        guard method == "GET" else { return nil }
+        guard resolvedEffectiveShield(forHost: targetURL.host(), globalEnabled: isShieldEnabled) else {
+            return nil
+        }
+
+        let now = ContinuousClock.now
+        let incomingAbsolute = targetURL.absoluteString
+        var activeHopCount = 0
+        if let recent = recentSanitizedNavigation {
+            if now - recent.recordedAt <= .seconds(2) {
+                if incomingAbsolute == recent.sanitized
+                    || incomingAbsolute == recent.original
+                    || recent.hopCount >= 2 {
+                    return nil
+                }
+                activeHopCount = recent.hopCount
+            } else {
+                recentSanitizedNavigation = nil
+            }
+        }
+
+        guard let result = contentBlocker.sanitizeNavigationURL(targetURL, sourceURL: sourceURL),
+              result.sanitizedURL != targetURL,
+              let sanitizedScheme = result.sanitizedURL.scheme?.lowercased(),
+              (sanitizedScheme == "http" || sanitizedScheme == "https") else {
+            return nil
+        }
+
+        recentSanitizedNavigation = RecentSanitizedNavigation(
+            original: incomingAbsolute,
+            sanitized: result.sanitizedURL.absoluteString,
+            hopCount: activeHopCount + 1,
+            recordedAt: now
+        )
+        return result
+    }
+
     public func webView(
         _ webView: WKWebView,
         decidePolicyFor navigationAction: WKNavigationAction,
@@ -3203,12 +4538,18 @@ extension CleanroomWebKitSession: WKNavigationDelegate, WKUIDelegate, WKDownload
                 UIApplication.shared.open(url)
             }
             decisionHandler(.cancel, preferences)
+            if navigationAction.targetFrame?.isMainFrame == true && !webView.isLoading && !isLoadingInlinePDF {
+                isLoading = false
+            }
             return
         }
 
         if !["http", "https", "about", "blob"].contains(scheme) {
-            blockedPopupCount += 1
+            recordBlockedPopup(url: nil, showBanner: false)
             decisionHandler(.cancel, preferences)
+            if navigationAction.targetFrame?.isMainFrame == true && !webView.isLoading && !isLoadingInlinePDF {
+                isLoading = false
+            }
             return
         }
 
@@ -3226,6 +4567,108 @@ extension CleanroomWebKitSession: WKNavigationDelegate, WKUIDelegate, WKDownload
         }
 
         if navigationAction.targetFrame?.isMainFrame == true,
+           (scheme == "http" || scheme == "https") {
+            let isExplicitOmniboxLoad = (pendingExplicitLoadURL != nil && pendingExplicitLoadURL == url)
+            if isExplicitOmniboxLoad {
+                pendingExplicitLoadURL = nil
+            }
+
+            // Layer 3b: Deferred `about:blank` child popup quarantine enforcement on first real `http(s)` navigation.
+            if isPendingPopupQuarantine {
+                let withinTTL = popupQuarantineDeadline.map { ContinuousClock.now <= $0 } ?? false
+                let openerURL = popupQuarantineOpenerURL
+                let openerSession = popupQuarantineOpenerSession
+                clearPopupQuarantine()
+                if withinTTL && !isExplicitOmniboxLoad {
+                    let effectiveForOpener = resolvedEffectiveShield(
+                        forHost: openerURL?.host(),
+                        globalEnabled: openerSession?.isShieldEnabled ?? isShieldEnabled
+                    )
+                    if effectiveForOpener {
+                        let isSameSite = Self.sharesBaseDomain(url, with: openerURL)
+                        let isThirdParty = !isSameSite
+                        let isKnownAuth = Self.isTrustedAuthPopupHost(url.host())
+                        let decision = contentBlocker.evaluatePopup(
+                            targetURL: url,
+                            sourceURL: openerURL,
+                            isThirdParty: isThirdParty
+                        )
+                        let shouldKill = (decision == .block)
+                            || (decision == .noMatch && isThirdParty && !isKnownAuth && navigationAction.navigationType == .other)
+                        if shouldKill {
+                            if let openerSession {
+                                openerSession.recordBlockedPopup(url: url, showBanner: decision != .block)
+                            } else {
+                                recordBlockedPopup(url: url, showBanner: false)
+                            }
+                            decisionHandler(.cancel, preferences)
+                            onRequestCloseSelf?()
+                            return
+                        }
+                    }
+                }
+            }
+
+            // Layer 4: Tab-under guard cancelling programmatic `.other` cross-origin main-frame redirects
+            // that match an explicit `$popup` block rule (never blocks user omnibox loads, normal link clicks,
+            // or trusted OAuth/payment redirects), always surfacing the recovery banner so legitimate
+            // same-site -> 302 external redirects are never silently eaten without 1-tap recovery.
+            let currentPageURL = webView.url ?? currentURL
+            if !isExplicitOmniboxLoad,
+               navigationAction.navigationType == .other,
+               let currentPageURL,
+               let currentScheme = currentPageURL.scheme?.lowercased(),
+               (currentScheme == "http" || currentScheme == "https"),
+               !Self.sharesBaseDomain(url, with: currentPageURL),
+               !Self.isTrustedAuthPopupHost(url.host()),
+               resolvedEffectiveShield(forHost: currentPageURL.host(), globalEnabled: isShieldEnabled) {
+                let decision = contentBlocker.evaluatePopup(
+                    targetURL: url,
+                    sourceURL: currentPageURL,
+                    isThirdParty: true
+                )
+                if decision == .block {
+                    recordBlockedPopup(url: url, showBanner: true)
+                    decisionHandler(.cancel, preferences)
+                    if !webView.isLoading && !isLoadingInlinePDF {
+                        isLoading = false
+                    }
+                    return
+                }
+            }
+
+            // Main-frame URL hygiene (`$urlskip` + `$removeparam`): runs strictly on main-frame
+            // HTTP(S) GET navigations when Shield is enabled for the target host — never on POST,
+            // form submissions, subframes, or `.backForward` history restores — with a 2-second /
+            // max-2-hop loop guard so server 302 bounces never loop.
+            let hygieneSourceURL = webView.url ?? (isExplicitOmniboxLoad ? nil : currentURL)
+            if let sanitization = sanitizedNavigationResultIfApplicable(
+                for: url,
+                sourceURL: hygieneSourceURL,
+                navigationAction: navigationAction
+            ) {
+                if isExplicitOmniboxLoad {
+                    pendingExplicitLoadURL = sanitization.sanitizedURL
+                    if currentURLString == url.absoluteString {
+                        currentURLString = sanitization.sanitizedURL.absoluteString
+                    }
+                }
+                var cleanRequest = URLRequest(
+                    url: sanitization.sanitizedURL,
+                    cachePolicy: navigationAction.request.cachePolicy,
+                    timeoutInterval: navigationAction.request.timeoutInterval
+                )
+                cleanRequest.httpShouldHandleCookies = navigationAction.request.httpShouldHandleCookies
+                cleanRequest.allowsCellularAccess = navigationAction.request.allowsCellularAccess
+                cleanRequest.attribution = navigationAction.request.attribution
+                decisionHandler(.cancel, preferences)
+                isLoading = true
+                webView.load(cleanRequest)
+                return
+            }
+        }
+
+        if navigationAction.targetFrame?.isMainFrame == true,
            let targetHost = url.host(),
            !targetHost.isEmpty {
             if lastAppliedUserAgentProfile != effectiveUA {
@@ -3236,11 +4679,10 @@ extension CleanroomWebKitSession: WKNavigationDelegate, WKUIDelegate, WKDownload
                   let subframeHost = url.host(),
                   !subframeHost.isEmpty {
             let mainHost = currentURL?.host()
-            CleanroomContentBlocker.shared.ensureSubframeScriptlets(
+            contentBlocker.ensureSubframeShieldInjections(
                 forHost: subframeHost,
                 on: webView.configuration.userContentController,
-                shieldEnabled: resolvedEffectiveShield(forHost: mainHost, globalEnabled: isShieldEnabled),
-                mainHost: mainHost
+                shieldEnabled: resolvedEffectiveShield(forHost: mainHost, globalEnabled: isShieldEnabled)
             )
         }
 
@@ -3256,6 +4698,9 @@ extension CleanroomWebKitSession: WKNavigationDelegate, WKUIDelegate, WKDownload
             ])
         }
 
+        if navigationAction.targetFrame?.isMainFrame == true {
+            navigationGeneration &+= 1
+        }
         decisionHandler(.allow, preferences)
     }
 
@@ -3598,78 +5043,373 @@ extension CleanroomWebKitSession: WKNavigationDelegate, WKUIDelegate, WKDownload
         completionHandler: @escaping @MainActor (UIContextMenuConfiguration?) -> Void
     ) {
         // When there is no HTTP(S) link, return `nil` so WebKit presents its native image/text menu intact.
-        guard let linkURL = elementInfo.linkURL,
-              let scheme = linkURL.scheme?.lowercased(),
-              ["http", "https"].contains(scheme) else {
+        let linkURL = Self.validatedHTTPURL(elementInfo.linkURL)
+        guard let linkURL else {
             completionHandler(nil)
             return
         }
-
-        let config = UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] suggestedActions in
-            let openBG = UIAction(
-                title: L("Open in Background Tab"),
-                image: UIImage(systemName: "plus.square.on.square")
-            ) { _ in
-                guard let self else { return }
-                self.onOpenLinkInTab?(linkURL, self.isPrivate, false)
-            }
-            let openFG = UIAction(
-                title: L("Open in New Tab"),
-                image: UIImage(systemName: "arrow.up.right.square")
-            ) { _ in
-                guard let self else { return }
-                self.onOpenLinkInTab?(linkURL, self.isPrivate, true)
-            }
-            let openPriv = UIAction(
-                title: L("Open in Private Tab"),
-                image: UIImage(systemName: "hand.raised")
-            ) { _ in
-                self?.onOpenLinkInTab?(linkURL, true, true)
-            }
-            let downloadAct = UIAction(
-                title: L("Download Linked File"),
-                image: UIImage(systemName: "arrow.down.circle")
-            ) { _ in
-                guard let self else { return }
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    let headers = await self.buildHostScopedDownloadHeaders(for: linkURL)
-                    let last = linkURL.lastPathComponent
-                    let suggestedName = (!last.isEmpty && last != "/") ? last : nil
-                    let normalizedDomain = linkURL.host().map { LiveContainerEnvironment.HostNormalizer.normalize($0) }
-                    let request = BrowserDownloadRequest(
-                        url: linkURL,
-                        suggestedFilename: suggestedName,
-                        expectedBytes: nil,
-                        headers: headers,
-                        sourceDomain: (normalizedDomain?.isEmpty == false) ? normalizedDomain : nil,
-                        sourceProfileID: self.transferSourceProfileID
-                    )
-                    self.onEnqueueBrowserDownload?(request)
-                }
-            }
-            let copyAct = UIAction(
-                title: L("Copy Link"),
-                image: UIImage(systemName: "doc.on.doc")
-            ) { _ in
-                UIPasteboard.general.string = linkURL.absoluteString
-            }
-            let shareAct = UIAction(
-                title: L("Share Link"),
-                image: UIImage(systemName: "square.and.arrow.up")
-            ) { _ in
-                self?.onShareURL?(linkURL)
-            }
-
-            var children: [UIMenuElement] = [openBG, openFG, openPriv, downloadAct, copyAct, shareAct]
-            let preserved = Self.filterNonDuplicateSuggestedActions(suggestedActions)
-            if !preserved.isEmpty {
-                children.append(UIMenu(title: "", options: .displayInline, children: preserved))
-            }
-            return UIMenu(title: linkURL.host() ?? linkURL.absoluteString, children: children)
-        }
+        let config = makeLinkContextMenuConfiguration(
+            linkURL: linkURL,
+            imageURL: nil,
+            includeSuggestedActions: true
+        )
         completionHandler(config)
     }
+
+    private static func validatedHTTPURL(_ url: URL?) -> URL? {
+        guard let url,
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            return nil
+        }
+        return url
+    }
+
+    /// Shared context menu builder used by iOS `WKUIDelegate.contextMenuConfigurationForElement`
+    /// and Mac Catalyst's `UIContextMenuInteraction` bridge.
+    public func makeLinkContextMenuConfiguration(
+        linkURL: URL?,
+        imageURL: URL?,
+        includeSuggestedActions: Bool = false
+    ) -> UIContextMenuConfiguration? {
+        let validLink = Self.validatedHTTPURL(linkURL)
+        let validImage = Self.validatedHTTPURL(imageURL)
+        guard validLink != nil || validImage != nil else { return nil }
+
+        return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] suggestedActions in
+            var children: [UIMenuElement] = []
+
+            if let validLink {
+                let openBG = UIAction(
+                    title: L("Open in Background Tab"),
+                    image: UIImage(systemName: "plus.square.on.square")
+                ) { _ in
+                    guard let self else { return }
+                    self.onOpenLinkInTab?(validLink, self.isPrivate, false)
+                }
+                let openFG = UIAction(
+                    title: L("Open in New Tab"),
+                    image: UIImage(systemName: "arrow.up.right.square")
+                ) { _ in
+                    guard let self else { return }
+                    self.onOpenLinkInTab?(validLink, self.isPrivate, true)
+                }
+                let openPriv = UIAction(
+                    title: L("Open in Private Tab"),
+                    image: UIImage(systemName: "hand.raised")
+                ) { _ in
+                    self?.onOpenLinkInTab?(validLink, true, true)
+                }
+                let downloadAct = UIAction(
+                    title: L("Download Linked File"),
+                    image: UIImage(systemName: "arrow.down.circle")
+                ) { _ in
+                    guard let self else { return }
+                    self.enqueueDirectBrowserDownload(for: validLink)
+                }
+                let copyAct = UIAction(
+                    title: L("Copy Link"),
+                    image: UIImage(systemName: "doc.on.doc")
+                ) { _ in
+                    UIPasteboard.general.string = validLink.absoluteString
+                }
+                let shareAct = UIAction(
+                    title: L("Share Link"),
+                    image: UIImage(systemName: "square.and.arrow.up")
+                ) { _ in
+                    self?.onShareURL?(validLink)
+                }
+                children.append(contentsOf: [openBG, openFG, openPriv, downloadAct, copyAct, shareAct])
+            }
+
+            if let validImage {
+                let openImg = UIAction(
+                    title: L("Open Image in New Tab"),
+                    image: UIImage(systemName: "photo")
+                ) { _ in
+                    guard let self else { return }
+                    self.onOpenLinkInTab?(validImage, self.isPrivate, true)
+                }
+                let downloadImg = UIAction(
+                    title: L("Download Image"),
+                    image: UIImage(systemName: "arrow.down.circle")
+                ) { _ in
+                    guard let self else { return }
+                    self.enqueueDirectBrowserDownload(for: validImage)
+                }
+                let copyImg = UIAction(
+                    title: L("Copy Image Address"),
+                    image: UIImage(systemName: "doc.on.doc")
+                ) { _ in
+                    UIPasteboard.general.string = validImage.absoluteString
+                }
+                if children.isEmpty {
+                    children.append(contentsOf: [openImg, downloadImg, copyImg])
+                } else {
+                    children.append(UIMenu(title: "", options: .displayInline, children: [openImg, downloadImg, copyImg]))
+                }
+            }
+
+            if includeSuggestedActions {
+                let preserved = Self.filterNonDuplicateSuggestedActions(suggestedActions)
+                if !preserved.isEmpty {
+                    children.append(UIMenu(title: "", options: .displayInline, children: preserved))
+                }
+            }
+
+            let menuTitle = (validLink ?? validImage)?.host() ?? (validLink ?? validImage)?.absoluteString ?? ""
+            return UIMenu(title: menuTitle, children: children)
+        }
+    }
+
+    private func enqueueDirectBrowserDownload(for targetURL: URL) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let headers = await self.buildHostScopedDownloadHeaders(for: targetURL)
+            let last = targetURL.lastPathComponent
+            let suggestedName = (!last.isEmpty && last != "/") ? last : nil
+            let normalizedDomain = targetURL.host().map { LiveContainerEnvironment.HostNormalizer.normalize($0) }
+            let request = BrowserDownloadRequest(
+                url: targetURL,
+                suggestedFilename: suggestedName,
+                expectedBytes: nil,
+                headers: headers,
+                sourceDomain: (normalizedDomain?.isEmpty == false) ? normalizedDomain : nil,
+                sourceProfileID: self.transferSourceProfileID
+            )
+            self.onEnqueueBrowserDownload?(request)
+        }
+    }
+
+    fileprivate func handleClientBridgePayload(_ body: [String: Any], frameInfo: WKFrameInfo? = nil) {
+        guard let type = body["type"] as? String else { return }
+        switch type {
+        #if targetEnvironment(macCatalyst)
+        case "macContextHover":
+            guard let frameInfo, frameInfo.isMainFrame else { return }
+            let rawHref = (body["href"] as? String) ?? ""
+            let rawImg = (body["imgSrc"] as? String) ?? ""
+            let linkURL = rawHref.isEmpty ? nil : Self.validatedHTTPURL(URL(string: rawHref))
+            let imageURL = rawImg.isEmpty ? nil : Self.validatedHTTPURL(URL(string: rawImg))
+            guard linkURL != nil || imageURL != nil else {
+                macHoverContextHit = nil
+                return
+            }
+            var cssRect: CGRect?
+            if (body["hasRect"] as? Bool) == true,
+               let left = (body["left"] as? NSNumber)?.doubleValue,
+               let top = (body["top"] as? NSNumber)?.doubleValue,
+               let right = (body["right"] as? NSNumber)?.doubleValue,
+               let bottom = (body["bottom"] as? NSNumber)?.doubleValue,
+               right > left, bottom > top {
+                cssRect = CGRect(x: left, y: top, width: right - left, height: bottom - top)
+            }
+            macHoverContextHit = MacHoverContextHit(
+                linkURL: linkURL,
+                imageURL: imageURL,
+                cssRect: cssRect,
+                updatedAt: Date.timeIntervalSinceReferenceDate
+            )
+        #endif
+        case "gestureAudit":
+            let rawHref = (body["anchorHref"] as? String) ?? ""
+            let trimmedHref = rawHref.trimmingCharacters(in: .whitespacesAndNewlines)
+            lastClickGestureAudit = ClickGestureAudit(
+                isTrusted: (body["isTrusted"] as? Bool) ?? true,
+                isInvisibleOverlay: (body["isInvisibleOverlay"] as? Bool) ?? false,
+                overMedia: (body["overMedia"] as? Bool) ?? false,
+                areaRatio: (body["areaRatio"] as? NSNumber)?.doubleValue ?? 0,
+                anchorHref: trimmedHref.isEmpty ? nil : trimmedHref,
+                anchorTargetBlank: (body["anchorTargetBlank"] as? Bool) ?? false,
+                isMainFrame: frameInfo?.isMainFrame == true,
+                recordedAt: .now
+            )
+        case "shieldStatsDelta":
+            var updated = pageShieldStats
+            if let cosmeticDelta = (body["cosmeticHiddenCount"] as? NSNumber)?.intValue, cosmeticDelta > 0 {
+                updated.hiddenCosmeticCount += cosmeticDelta
+            }
+            if let rawHosts = body["resourceHosts"] as? [String: Any], !rawHosts.isEmpty {
+                for (rawHost, rawVal) in rawHosts {
+                    guard let count = (rawVal as? NSNumber)?.intValue, count > 0 else { continue }
+                    let cleanHost = contentBlocker.normalizeRuleMatchHost(rawHost) ?? rawHost.lowercased()
+                    guard !cleanHost.isEmpty else { continue }
+                    updated.blockedResourceCount += count
+                    if updated.blockedResourceHosts[cleanHost] != nil || updated.blockedResourceHosts.count < 64 {
+                        updated.blockedResourceHosts[cleanHost, default: 0] += count
+                    }
+                }
+            }
+            if updated != pageShieldStats {
+                pageShieldStats = updated
+            }
+        case "pickerState":
+            let rawMode = (body["mode"] as? String) ?? ""
+            guard rawMode != "none", let parsedMode = ElementPickerMode(rawValue: rawMode) else {
+                activeElementPickerMode = nil
+                elementPickerState = nil
+                return
+            }
+            activeElementPickerMode = parsedMode
+            elementPickerState = ElementPickerState(
+                mode: parsedMode,
+                selector: (body["selector"] as? String) ?? "",
+                matchCount: (body["matchCount"] as? NSNumber)?.intValue ?? 0,
+                canStepParent: (body["canStepParent"] as? Bool) ?? false,
+                canStepChild: (body["canStepChild"] as? Bool) ?? false,
+                zappedCount: (body["zappedCount"] as? NSNumber)?.intValue ?? 0
+            )
+        case "pickerCommit":
+            guard let frameInfo, frameInfo.isMainFrame else { return }
+            let committedMatchCount = max(1, elementPickerState?.matchCount ?? 1)
+            activeElementPickerMode = nil
+            elementPickerState = nil
+            let rawSelector = ((body["selector"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let originHost = Self.normalizedOriginHost(frameInfo.securityOrigin.host)
+            let rawHost = originHost.isEmpty ? activeRuleMatchHost : originHost
+            guard !rawSelector.isEmpty,
+                  let normalizedHost = contentBlocker.normalizeRuleMatchHost(rawHost),
+                  !normalizedHost.isEmpty else {
+                return
+            }
+            let ruleLine = "\(normalizedHost)##\(rawSelector)"
+            var updated = pageShieldStats
+            updated.hiddenCosmeticCount += committedMatchCount
+            pageShieldStats = updated
+            let blocker = contentBlocker
+            Task { @MainActor in
+                _ = await blocker.appendUserRule(ruleLine)
+            }
+        case "pwFieldFocus":
+            guard let frameInfo, frameInfo.isMainFrame else { return }
+            let focused = (body["focused"] as? Bool) ?? false
+            isPasswordFieldFocused = focused
+            if focused, let url = backingWebView?.url, PasswordVaultUtilities.isSecureCredentialOrigin(url) {
+                refreshMatchingSavedPasswords(for: url)
+            }
+        case "pwSubmitted":
+            guard !isPrivate else { return }
+            guard let frameInfo, frameInfo.isMainFrame else { return }
+            guard let originURL = Self.originURL(from: frameInfo.securityOrigin),
+                  PasswordVaultUtilities.isSecureCredentialOrigin(originURL),
+                  let password = body["password"] as? String,
+                  !password.isEmpty else {
+                return
+            }
+            let username = (body["username"] as? String) ?? ""
+            let title = (body["title"] as? String) ?? pageTitle
+            let targetProfile = passwordVaultProfileID
+            Task { @MainActor [weak self] in
+                let offer = await PasswordVaultStore.shared.evaluateSubmittedLogin(
+                    profileID: targetProfile,
+                    originURL: originURL,
+                    pageTitle: title,
+                    username: username,
+                    password: password
+                )
+                guard let self, let offer else { return }
+                self.pendingPasswordSaveOffer = offer
+            }
+        default:
+            break
+        }
+    }
+
+    public func refreshMatchingSavedPasswords(for url: URL? = nil, vault: PasswordVaultStore = .shared) {
+        let targetURL = url ?? backingWebView?.url
+        guard let targetURL, PasswordVaultUtilities.isSecureCredentialOrigin(targetURL) else {
+            if !matchingSavedPasswords.isEmpty {
+                matchingSavedPasswords = []
+            }
+            return
+        }
+        let targetProfile = passwordVaultProfileID
+        let expectedHost = targetURL.host()?.lowercased()
+        Task { @MainActor [weak self] in
+            let matches = await vault.matchingEntries(forURL: targetURL, profileID: targetProfile)
+            guard let self else { return }
+            if let liveHost = self.backingWebView?.url?.host()?.lowercased(),
+               let expectedHost, liveHost != expectedHost {
+                return
+            }
+            if self.matchingSavedPasswords != matches {
+                self.matchingSavedPasswords = matches
+            }
+        }
+    }
+
+    @discardableResult
+    public func autofillPassword(entry: SavedPasswordEntry, vault: PasswordVaultStore = .shared) async -> Bool {
+        guard let wv = backingWebView,
+              let currentURL = wv.url,
+              PasswordVaultUtilities.isSecureCredentialOrigin(currentURL) else {
+            return false
+        }
+        let validMatches = await vault.matchingEntries(forURL: currentURL, profileID: entry.profileID)
+        guard validMatches.contains(where: { $0.id == entry.id }) else {
+            return false
+        }
+        guard let plaintext = await vault.decryptPassword(entryID: entry.id, profileID: entry.profileID),
+              !plaintext.isEmpty else {
+            return false
+        }
+        let script = "return window.__dysprosiumFillCredentials ? window.__dysprosiumFillCredentials(u, p) : null;"
+        do {
+            let rawResult = try await wv.callAsyncJavaScript(
+                script,
+                arguments: ["u": entry.username, "p": plaintext],
+                in: nil,
+                contentWorld: .defaultClient
+            ) as? [String: Any]
+            let filled = (rawResult?["filledPassword"] as? Bool == true) || (rawResult?["filledUsername"] as? Bool == true)
+            if filled {
+                vault.touchLastUsed(entryID: entry.id, profileID: entry.profileID)
+                isPasswordFieldFocused = false
+            }
+            return filled
+        } catch {
+            return false
+        }
+    }
+
+    public func acceptPendingPasswordSave(vault: PasswordVaultStore = .shared) async {
+        guard let offer = pendingPasswordSaveOffer else { return }
+        pendingPasswordSaveOffer = nil
+        _ = await vault.saveCredential(
+            id: offer.existingEntryID,
+            profileID: offer.profileID,
+            siteHost: offer.siteHost,
+            originURL: offer.originURL,
+            title: offer.pageTitle,
+            username: offer.username,
+            password: offer.password
+        )
+        refreshMatchingSavedPasswords(vault: vault)
+    }
+
+    public func neverSavePendingPasswordHost(vault: PasswordVaultStore = .shared) async {
+        guard let offer = pendingPasswordSaveOffer else { return }
+        pendingPasswordSaveOffer = nil
+        await vault.markHostNeverSave(offer.siteHost, profileID: offer.profileID)
+    }
+
+    public func dismissPendingPasswordSave() {
+        pendingPasswordSaveOffer = nil
+    }
+
+    #if targetEnvironment(macCatalyst)
+    private func installMacContextMenuInteraction(on wv: WKWebView) {
+        let targetView: UIView = wv.scrollView.subviews.first(where: {
+            String(describing: type(of: $0)).contains("WKContentView")
+        }) ?? wv
+        let bridge = MacWebViewContextMenuBridge(session: self)
+        let interaction = UIContextMenuInteraction(delegate: bridge)
+        targetView.addInteraction(interaction)
+        self.macContextMenuBridge = bridge
+        self.macContextMenuInteraction = interaction
+        self.macContextMenuHostView = targetView
+    }
+    #endif
 
     // MARK: - Private Security, Download & Context-Menu Helpers
 
@@ -3880,7 +5620,67 @@ private final class WeakScriptMessageProxy: NSObject, WKScriptMessageHandler {
     }
 }
 
+private final class WeakClientBridgeMessageProxy: NSObject, WKScriptMessageHandler {
+    weak var target: CleanroomWebKitSession?
+
+    init(target: CleanroomWebKitSession) {
+        self.target = target
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard let dict = message.body as? [String: Any] else { return }
+        let frameInfo = message.frameInfo
+        target?.handleClientBridgePayload(dict, frameInfo: frameInfo)
+    }
+}
+
+#if targetEnvironment(macCatalyst)
+@MainActor
+private final class MacWebViewContextMenuBridge: NSObject, UIContextMenuInteractionDelegate {
+    weak var session: CleanroomWebKitSession?
+
+    init(session: CleanroomWebKitSession) {
+        self.session = session
+    }
+
+    func contextMenuInteraction(
+        _ interaction: UIContextMenuInteraction,
+        configurationForMenuAtLocation location: CGPoint
+    ) -> UIContextMenuConfiguration? {
+        guard let session,
+              let wv = session.liveWebViewIfLoaded,
+              let hit = session.macHoverContextHit,
+              (Date.timeIntervalSinceReferenceDate - hit.updatedAt) < 15.0 else {
+            return nil
+        }
+        if let rect = hit.cssRect, let interactionView = interaction.view {
+            let ptInWV = interactionView.convert(location, to: wv)
+            let zoom = max(0.25, wv.pageZoom)
+            let cssPt = CGPoint(
+                x: (ptInWV.x - wv.scrollView.adjustedContentInset.left) / zoom,
+                y: (ptInWV.y - wv.scrollView.adjustedContentInset.top) / zoom
+            )
+            if !rect.insetBy(dx: -18, dy: -18).contains(cssPt) {
+                return nil
+            }
+        }
+        return session.makeLinkContextMenuConfiguration(
+            linkURL: hit.linkURL,
+            imageURL: hit.imageURL,
+            includeSuggestedActions: false
+        )
+    }
+}
+#endif
+
+@MainActor
 private final class WeakDarkFetchMessageProxy: NSObject, WKScriptMessageHandlerWithReply {
+    weak var target: CleanroomWebKitSession?
+
+    init(target: CleanroomWebKitSession) {
+        self.target = target
+    }
+
     func userContentController(
         _ userContentController: WKUserContentController,
         didReceive message: WKScriptMessage
@@ -3889,7 +5689,19 @@ private final class WeakDarkFetchMessageProxy: NSObject, WKScriptMessageHandlerW
               let urlString = dict["url"] as? String else {
             return (["ok": false, "status": 400], nil)
         }
-        let reply = await DarkReaderEngine.shared.handleCrossOriginStylesheetFetch(urlString: urlString)
+        guard let permit = target?.beginDarkStylesheetFetch() else {
+            return (["ok": false, "status": 403], nil)
+        }
+        guard permit.allowed else {
+            return (["ok": false, "status": permit.status], nil)
+        }
+        defer {
+            target?.endDarkStylesheetFetch(sessionGeneration: permit.sessionGeneration)
+        }
+        let reply = await DarkReaderEngine.shared.handleCrossOriginStylesheetFetch(
+            urlString: urlString,
+            isPrivate: permit.isPrivate
+        )
         return (reply, nil)
     }
 }

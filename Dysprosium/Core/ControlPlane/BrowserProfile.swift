@@ -383,13 +383,34 @@ public final class ProfileWebsiteDataStoreRegistry {
     /// running single-profile with no pending deletions or secondary store directories on disk.
     public func collectOrphanedStores(keeping activeStoreUUIDs: Set<UUID>) async {
         let pending = loadPendingDeletedUUIDs()
-        let hasDiskDirectory = !Self.allWebsiteDataStoreRoots().isEmpty
+        let roots = Self.allWebsiteDataStoreRoots()
 
-        guard !pending.isEmpty || hasDiskDirectory else { return }
+        guard !pending.isEmpty || !roots.isEmpty else { return }
 
         _ = WKWebsiteDataStore.default()
         let existingIDs = Set(await WKWebsiteDataStore.allDataStoreIdentifiers)
-        let orphans = existingIDs.union(pending).subtracting(activeStoreUUIDs)
+        let diskDirsByUUID: [UUID: [URL]] = await Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            var found: [UUID: [URL]] = [:]
+            for root in roots {
+                guard let children = try? fm.contentsOfDirectory(
+                    at: root,
+                    includingPropertiesForKeys: [.isDirectoryKey],
+                    options: [.skipsHiddenFiles]
+                ) else { continue }
+                for child in children {
+                    let isDir = (try? child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                    guard isDir, let uuid = UUID(uuidString: child.lastPathComponent) else { continue }
+                    found[uuid, default: []].append(child)
+                }
+            }
+            return found
+        }.value
+
+        let orphans = existingIDs
+            .union(pending)
+            .union(diskDirsByUUID.keys)
+            .subtracting(activeStoreUUIDs)
         guard !orphans.isEmpty else {
             savePendingDeletedUUIDs([])
             return
@@ -400,9 +421,20 @@ public final class ProfileWebsiteDataStoreRegistry {
                 recordPendingDeletedUUID(uuid)
                 continue
             }
-            if existingIDs.contains(uuid) {
+            let wasTrackedByWebKit = existingIDs.contains(uuid)
+            if wasTrackedByWebKit {
                 await removeStore(forIdentifier: uuid)
-            } else {
+            }
+            let shouldSweepDiskDirs = !wasTrackedByWebKit || !loadPendingDeletedUUIDs().contains(uuid)
+            if shouldSweepDiskDirs, let dirs = diskDirsByUUID[uuid], !dirs.isEmpty {
+                await Task.detached(priority: .utility) {
+                    let fm = FileManager.default
+                    for dir in dirs where fm.fileExists(atPath: dir.path) {
+                        try? fm.removeItem(at: dir)
+                    }
+                }.value
+            }
+            if !wasTrackedByWebKit {
                 removePendingDeletedUUID(uuid)
             }
         }

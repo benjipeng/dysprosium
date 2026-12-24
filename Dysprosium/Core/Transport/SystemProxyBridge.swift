@@ -43,8 +43,10 @@ public enum SystemProxyBridge {
             return nil
         }
 
+        private static let bracketWhitespaceSet = CharacterSet(charactersIn: "[] \t\r\n")
+
         public func contains(ipString: String) -> Bool {
-            let trimmed = ipString.trimmingCharacters(in: CharacterSet(charactersIn: "[] \t\r\n"))
+            let trimmed = ipString.trimmingCharacters(in: Self.bracketWhitespaceSet)
             switch network {
             case .ipv4(let net):
                 guard let ip = Self.parseIPv4(trimmed) else { return false }
@@ -147,6 +149,8 @@ public enum SystemProxyBridge {
             self.excludeSimpleHostnames = excludeSimpleHostnames
         }
 
+        private static let bracketSet = CharacterSet(charactersIn: "[]")
+
         /// Returns `true` when `url` matches an OS bypass rule (simple hostname, excluded domain suffix,
         /// or parsed IPv4/IPv6 CIDR exception) and must connect directly rather than via the proxy.
         public func shouldBypass(url: URL) -> Bool {
@@ -154,7 +158,7 @@ public enum SystemProxyBridge {
                   !rawHost.isEmpty else {
                 return false
             }
-            let host = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+            let host = rawHost.trimmingCharacters(in: Self.bracketSet)
             if excludeSimpleHostnames && !host.contains(".") && !host.contains(":") {
                 return true
             }
@@ -177,6 +181,10 @@ public enum SystemProxyBridge {
         case hlsStream
         case streamProber
         case mediaResolver
+        case siteIcon
+        case darkReaderStylesheet
+        case contentBlockerSubscription
+        case egressProbe
     }
 
     /// Reference-counted lease keeping a pooled `URLSession` alive for the full duration of a
@@ -236,10 +244,13 @@ public enum SystemProxyBridge {
     static let logger = Logger(subsystem: "com.appautomaton.dysprosium", category: "SystemProxy")
     private static let sessionPoolLock = OSAllocatedUnfairLock<[PoolKey: ManagedSession]>(initialState: [:])
 
+    private static let loopbackHostTrimSet = CharacterSet(charactersIn: "[] \t\r\n")
+    private static let loopbackIPv4CIDR = CIDRBlock(network: .ipv4(0x7F00_0000), prefixLength: 8)
+
     private static func isLoopbackHost(_ host: String) -> Bool {
-        let clean = host.trimmingCharacters(in: CharacterSet(charactersIn: "[] \t\r\n")).lowercased()
+        let clean = host.trimmingCharacters(in: loopbackHostTrimSet).lowercased()
         if clean == "localhost" || clean == "::1" { return true }
-        return CIDRBlock.parse("127.0.0.0/8")?.contains(ipString: clean) == true
+        return loopbackIPv4CIDR.contains(ipString: clean)
     }
 
     /// Pure parser for a `CFNetworkCopySystemProxySettings()` dictionary so both runtime and tests
@@ -251,8 +262,12 @@ public enum SystemProxyBridge {
             return false
         }
         func parsePort(_ key: String) -> UInt16? {
-            guard let raw = (settings[key] as? NSNumber)?.intValue,
-                  raw >= 1, raw <= 65535 else {
+            guard let num = settings[key] as? NSNumber,
+                  CFGetTypeID(num as CFTypeRef) != CFBooleanGetTypeID() else {
+                return nil
+            }
+            let raw = num.intValue
+            guard raw >= 1, raw <= 65535 else {
                 return nil
             }
             return UInt16(raw)
@@ -388,6 +403,25 @@ public enum SystemProxyBridge {
         #endif
     }
 
+    /// Non-blocking variant of `currentDescriptor()` safe for `@MainActor` callers (such as WebKit data-store
+    /// sync during tab creation). Never invokes blocking `Darwin.poll(25 ms)`: returns the immediately available
+    /// descriptor from `CFNetworkCopySystemProxySettings` + cached Mac loopback probe state, and triggers a
+    /// single-flight background probe (`Task.detached(priority: .utility)`) whenever the loopback cache is stale,
+    /// calling `syncAllTrackedDataStoresAsync()` if the refreshed descriptor changed.
+    public static func currentDescriptorNonBlocking() -> ProxyDescriptor? {
+        guard let raw = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] else {
+            return nil
+        }
+        guard let resolved = resolveDescriptor(from: raw) else {
+            return nil
+        }
+        #if targetEnvironment(macCatalyst)
+        return resolveMacDedicatedLoopbackOverrideNonBlocking(base: resolved)
+        #else
+        return resolved
+        #endif
+    }
+
     #if targetEnvironment(macCatalyst)
     private static let dedicatedProxyPortDefaultsKey = "dysprosium.mac.dedicatedProxyPort"
     private static let defaultDedicatedLoopbackPort: UInt16 = 7899
@@ -397,9 +431,106 @@ public enum SystemProxyBridge {
         var port: UInt16 = 0
         var isListening: Bool = false
         var checkedAt: TimeInterval = 0
+        var isRefreshing: Bool = false
     }
 
     private static let loopbackProbeLock = OSAllocatedUnfairLock<LoopbackProbeCache>(initialState: LoopbackProbeCache())
+
+    private static func resolvedMacDedicatedTargetPort(
+        for base: ProxyDescriptor,
+        configuredRawValue: Any?
+    ) -> UInt16? {
+        guard isLoopbackHost(base.host) else { return nil }
+
+        let targetPort: UInt16
+        if let configuredRawValue {
+            let parsedInt: Int? = {
+                if let num = configuredRawValue as? NSNumber {
+                    guard CFGetTypeID(num as CFTypeRef) != CFBooleanGetTypeID() else {
+                        return nil
+                    }
+                    return num.intValue
+                }
+                if let str = configuredRawValue as? String {
+                    return Int(str.trimmingCharacters(in: .whitespacesAndNewlines))
+                }
+                return nil
+            }()
+            guard let raw = parsedInt, raw >= 1, raw <= 65535 else {
+                return nil
+            }
+            targetPort = UInt16(raw)
+        } else {
+            guard base.kind == .httpConnect, base.port == defaultClashVergeMixedPort else {
+                return nil
+            }
+            targetPort = defaultDedicatedLoopbackPort
+        }
+
+        guard targetPort != base.port else { return nil }
+        return targetPort
+    }
+
+    private static func makeDedicatedLoopbackDescriptor(
+        from base: ProxyDescriptor,
+        port targetPort: UInt16
+    ) -> ProxyDescriptor {
+        ProxyDescriptor(
+            kind: .httpConnect,
+            host: "127.0.0.1",
+            port: targetPort,
+            excludedDomains: base.excludedDomains,
+            excludedCIDRs: base.excludedCIDRs,
+            excludeSimpleHostnames: base.excludeSimpleHostnames
+        )
+    }
+
+    private static func resolveMacDedicatedLoopbackOverrideNonBlocking(base: ProxyDescriptor) -> ProxyDescriptor {
+        guard let targetPort = resolvedMacDedicatedTargetPort(
+            for: base,
+            configuredRawValue: UserDefaults.standard.object(forKey: dedicatedProxyPortDefaultsKey)
+        ) else {
+            return base
+        }
+
+        let now = Date.timeIntervalSinceReferenceDate
+        let (useOverrideNow, shouldRefresh): (Bool, Bool) = loopbackProbeLock.withLock { state in
+            let hasEntryForPort = (state.port == targetPort && state.checkedAt > 0)
+            let isFresh = hasEntryForPort && (now - state.checkedAt) < 5.0
+            let immediateOverride = hasEntryForPort && state.isListening
+            if isFresh {
+                return (immediateOverride, false)
+            }
+            if state.isRefreshing {
+                return (immediateOverride, false)
+            }
+            state.isRefreshing = true
+            return (immediateOverride, true)
+        }
+
+        let immediateDescriptor = useOverrideNow
+            ? makeDedicatedLoopbackDescriptor(from: base, port: targetPort)
+            : base
+
+        if shouldRefresh {
+            Task.detached(priority: .utility) {
+                let listening = probeLoopbackTCPPort(targetPort)
+                let finishedAt = Date.timeIntervalSinceReferenceDate
+                loopbackProbeLock.withLock { state in
+                    state.port = targetPort
+                    state.isListening = listening
+                    state.checkedAt = finishedAt
+                    state.isRefreshing = false
+                }
+                let refreshed = currentDescriptor()
+                if refreshed != immediateDescriptor {
+                    SystemProxyBridge.syncAllTrackedDataStoresAsync()
+                }
+            }
+        }
+
+        return immediateDescriptor
+    }
 
     /// On Mac Catalyst, `WKWebView` performs networking in Apple's shared system XPC service
     /// (`com.apple.WebKit.Networking`), which cannot be matched by Dysprosium's bundle path in Clash Verge
@@ -425,41 +556,11 @@ public enum SystemProxyBridge {
         configuredRawValue: Any?,
         portProbe: (UInt16) -> Bool
     ) -> ProxyDescriptor {
-        guard isLoopbackHost(base.host) else { return base }
-
-        let targetPort: UInt16
-        if let configuredRawValue {
-            let parsedInt: Int? = {
-                if let num = configuredRawValue as? NSNumber {
-                    return num.intValue
-                }
-                if let str = configuredRawValue as? String {
-                    return Int(str.trimmingCharacters(in: .whitespacesAndNewlines))
-                }
-                return nil
-            }()
-            guard let raw = parsedInt, raw >= 1, raw <= 65535 else {
-                return base
-            }
-            targetPort = UInt16(raw)
-        } else {
-            guard base.kind == .httpConnect, base.port == defaultClashVergeMixedPort else {
-                return base
-            }
-            targetPort = defaultDedicatedLoopbackPort
+        guard let targetPort = resolvedMacDedicatedTargetPort(for: base, configuredRawValue: configuredRawValue) else {
+            return base
         }
-
-        guard targetPort != base.port else { return base }
         guard portProbe(targetPort) else { return base }
-
-        return ProxyDescriptor(
-            kind: .httpConnect,
-            host: "127.0.0.1",
-            port: targetPort,
-            excludedDomains: base.excludedDomains,
-            excludedCIDRs: base.excludedCIDRs,
-            excludeSimpleHostnames: base.excludeSimpleHostnames
-        )
+        return makeDedicatedLoopbackDescriptor(from: base, port: targetPort)
     }
 
     private static func isLoopbackTCPPortListening(_ port: UInt16) -> Bool {
@@ -506,7 +607,20 @@ public enum SystemProxyBridge {
         guard errno == EINPROGRESS else { return false }
 
         var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-        guard Darwin.poll(&pfd, 1, 25) > 0 else { return false }
+        let deadline = ContinuousClock.now + .milliseconds(25)
+        var pollRC: Int32 = -1
+        while true {
+            let remaining = deadline - ContinuousClock.now
+            guard remaining > .zero else { return false }
+            let remainingMs = Int32(max(1, min(25, (remaining.components.seconds * 1000) + (remaining.components.attoseconds / 1_000_000_000_000_000))))
+            pfd.revents = 0
+            pollRC = Darwin.poll(&pfd, 1, remainingMs)
+            if pollRC < 0 && errno == EINTR {
+                continue
+            }
+            break
+        }
+        guard pollRC > 0 else { return false }
 
         var soError: Int32 = 0
         var len = socklen_t(MemoryLayout<Int32>.size)
@@ -549,14 +663,18 @@ public enum SystemProxyBridge {
         let cfg = URLSessionConfiguration.ephemeral
         switch profile {
         case .rangeTransfer:
+            cfg.urlCache = nil
             cfg.httpMaximumConnectionsPerHost = 32
             cfg.timeoutIntervalForRequest = 30
             cfg.timeoutIntervalForResource = 60 * 60 * 6
             cfg.waitsForConnectivity = true
         case .hlsStream:
+            cfg.urlCache = nil
             cfg.httpMaximumConnectionsPerHost = 24
             cfg.timeoutIntervalForRequest = 30
         case .streamProber:
+            cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+            cfg.urlCache = nil
             cfg.httpShouldSetCookies = false
             cfg.httpCookieAcceptPolicy = .never
             cfg.timeoutIntervalForRequest = 10
@@ -567,6 +685,38 @@ public enum SystemProxyBridge {
             cfg.urlCache = nil
             cfg.timeoutIntervalForRequest = 10
             cfg.timeoutIntervalForResource = 20
+        case .siteIcon:
+            cfg.urlCache = nil
+            cfg.httpShouldSetCookies = false
+            cfg.httpCookieAcceptPolicy = .never
+            cfg.timeoutIntervalForRequest = 6
+            cfg.timeoutIntervalForResource = 10
+            cfg.httpAdditionalHeaders = [
+                "User-Agent": HLSStreamEngine.iosSafariUserAgent,
+                "Accept": "image/avif,image/webp,image/apng,image/png,image/*,*/*;q=0.8"
+            ]
+        case .darkReaderStylesheet:
+            cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            cfg.urlCache = nil
+            cfg.timeoutIntervalForRequest = 8
+            cfg.timeoutIntervalForResource = 12
+            cfg.httpShouldSetCookies = false
+            cfg.httpCookieAcceptPolicy = .never
+            cfg.httpCookieStorage = nil
+        case .contentBlockerSubscription:
+            cfg.urlCache = nil
+            cfg.httpShouldSetCookies = false
+            cfg.httpCookieAcceptPolicy = .never
+            cfg.timeoutIntervalForRequest = 18
+            cfg.timeoutIntervalForResource = 35
+        case .egressProbe:
+            cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            cfg.urlCache = nil
+            cfg.httpShouldSetCookies = false
+            cfg.httpCookieAcceptPolicy = .never
+            cfg.httpCookieStorage = nil
+            cfg.timeoutIntervalForRequest = 6
+            cfg.timeoutIntervalForResource = 10
         }
         applyToURLSessionConfiguration(cfg, descriptor: descriptor)
         return cfg

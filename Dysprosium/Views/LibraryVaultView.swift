@@ -535,13 +535,16 @@ struct LibraryVaultView: View {
             TextField(L("Filename"), text: $renameText)
             Button(L("Save")) {
                 if let target = renamingEntry {
-                    _ = try? scheduler.renameVaultFile(
-                        jobID: target.trackedJobID,
-                        currentFileURL: target.fileURL,
-                        newBaseOrFullName: renameText
-                    )
+                    let nextName = renameText
                     renamingEntry = nil
-                    refreshDiskInventory()
+                    Task { @MainActor in
+                        _ = try? await scheduler.renameVaultFileAsync(
+                            jobID: target.trackedJobID,
+                            currentFileURL: target.fileURL,
+                            newBaseOrFullName: nextName
+                        )
+                        refreshDiskInventory()
+                    }
                 }
             }
             Button(L("Cancel"), role: .cancel) {
@@ -1083,22 +1086,31 @@ struct LibraryVaultView: View {
     }
 
     private func deleteEntry(_ entry: MergedVaultEntry) {
-        if let jobID = entry.trackedJobID {
-            scheduler.remove(id: jobID, deleteVaultFile: true)
+        diskItems.removeAll { $0.id == entry.id }
+        Task { @MainActor in
+            if let jobID = entry.trackedJobID {
+                await scheduler.removeAsync(id: jobID, deleteVaultFile: true)
+            }
+            let fileURL = entry.fileURL
+            await Task.detached(priority: .userInitiated) {
+                LiveContainerEnvironment.coordinatedRemoveItem(at: fileURL)
+            }.value
+            refreshDiskInventory()
         }
-        try? FileManager.default.removeItem(at: entry.fileURL)
-        refreshDiskInventory()
     }
 
     private func removeLocalFileKeepingHistory(_ entry: MergedVaultEntry) {
-        scheduler.removeLocalFileKeepingHistory(jobID: entry.trackedJobID, fileURL: entry.fileURL)
+        diskItems.removeAll { $0.id == entry.id }
         if let jobID = entry.trackedJobID {
             selection = .historyRecord(jobID)
             if compactInspectorSelection == .savedFile(entry.id) {
                 compactInspectorSelection = .historyRecord(jobID)
             }
         }
-        refreshDiskInventory()
+        Task { @MainActor in
+            await scheduler.removeLocalFileKeepingHistoryAsync(jobID: entry.trackedJobID, fileURL: entry.fileURL)
+            refreshDiskInventory()
+        }
     }
 }
 

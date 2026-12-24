@@ -11,6 +11,7 @@ struct EngineStatusView: View {
     @State private var downloadedFileCount: Int = 0
     @State private var browserFootprint: BrowserStorageFootprint?
     @State private var isShowingFilterSheet: Bool = false
+    @State private var isShowingPasswordsSheet: Bool = false
     @State private var isShowingClearStorageSheet: Bool = false
     @State private var isShowingProfilesSheet: Bool = false
     @State private var isViewVisible: Bool = false
@@ -20,6 +21,7 @@ struct EngineStatusView: View {
     @Bindable private var fingerprintShield = FingerprintShieldEngine.shared
     @Bindable private var languageStore = AppLanguageStore.shared
     @Bindable private var appAppearanceStore = DysprosiumAppAppearanceStore.shared
+    @Bindable private var egressProbe = NetworkEgressProbe.shared
 
     var body: some View {
         List {
@@ -181,6 +183,50 @@ struct EngineStatusView: View {
                 }
             }
 
+            Section {
+                Picker(L("Caching Policy"), selection: $browserStore.tabMemoryMode) {
+                    ForEach(TabMemoryMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .accessibilityIdentifier("engine-tab-memory-mode-picker")
+
+                LabeledContent(L("Live WebViews")) {
+                    let live = browserStore.liveWebViewCount
+                    let cap = browserStore.effectiveTabBudget.maxLiveWebViews
+                    let sleeping = browserStore.sleepingTabCount
+                    if sleeping > 0 {
+                        Text(L("\(live) / \(cap) · \(sleeping) sleeping"))
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("\(live) / \(cap)")
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                let sleepableCount = browserStore.eligibleBackgroundSleepTabCount
+                Button {
+                    _ = browserStore.hibernateAllInactiveTabs()
+                } label: {
+                    Label(
+                        sleepableCount > 0
+                            ? L("Sleep Background Tabs (\(sleepableCount))")
+                            : L("Sleep Background Tabs"),
+                        systemImage: "moon.zzz"
+                    )
+                    .symbolRenderingMode(.monochrome)
+                }
+                .disabled(sleepableCount == 0)
+                .accessibilityIdentifier("engine-sleep-background-tabs-button")
+            } header: {
+                Text(L("Tab Memory & Caching"))
+            } footer: {
+                Text(tabMemoryPolicyFooterText)
+            }
+            .font(.subheadline)
+
             Section(L("Content Shield")) {
                 LabeledContent(
                     L("Active Filter Lists"),
@@ -198,6 +244,13 @@ struct EngineStatusView: View {
                     isShowingFilterSheet = true
                 } label: {
                     Label(L("Manage Filter Subscriptions…"), systemImage: "shield.lefthalf.filled.badge.checkmark")
+                        .symbolRenderingMode(.monochrome)
+                }
+
+                Button {
+                    isShowingPasswordsSheet = true
+                } label: {
+                    Label(L("Manage Passwords…"), systemImage: "key.fill")
                         .symbolRenderingMode(.monochrome)
                 }
             }
@@ -253,6 +306,44 @@ struct EngineStatusView: View {
             .font(.subheadline)
 
             Section(L("Runtime")) {
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L("Public Egress IP"))
+                        if let snap = egressProbe.snapshot {
+                            let details = [
+                                snap.locationSummary.isEmpty ? nil : "\(snap.flagEmoji.map { "\($0) " } ?? "")\(snap.locationSummary)",
+                                snap.proxyLabel
+                            ].compactMap { $0 }.joined(separator: " · ")
+                            Text(details)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else if let err = egressProbe.lastError {
+                            Text(err)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer(minLength: 8)
+                    if let snap = egressProbe.snapshot {
+                        Text(snap.ip)
+                            .font(.subheadline.monospaced())
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    } else if egressProbe.isRefreshing {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                    Button {
+                        egressProbe.refresh()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(egressProbe.isRefreshing)
+                    .accessibilityLabel(L("Refresh"))
+                }
+
                 LabeledContent(
                     L("Host Container"),
                     value: (probe?.isLiveContainerGuest == true) ? L("LiveContainer Guest") : L("Standalone")
@@ -273,9 +364,7 @@ struct EngineStatusView: View {
         .listSectionSpacing(DysprosiumTokens.Space.sectionSpacing)
         .onAppear {
             isViewVisible = true
-            Task { @MainActor in
-                await refreshStorageDiagnostics()
-            }
+            egressProbe.refreshIfNeeded()
         }
         .onDisappear {
             isViewVisible = false
@@ -289,6 +378,9 @@ struct EngineStatusView: View {
         }
         .sheet(isPresented: $isShowingFilterSheet) {
             FilterShieldManagementSheet(session: nil, browserStore: browserStore)
+        }
+        .sheet(isPresented: $isShowingPasswordsSheet) {
+            PasswordVaultSheet(browserStore: browserStore)
         }
         .sheet(
             isPresented: $isShowingClearStorageSheet,
@@ -315,6 +407,7 @@ struct EngineStatusView: View {
             }
         }
         .onChange(of: saveFolderManager.revision) { _, _ in
+            guard isViewVisible else { return }
             Task { @MainActor in
                 await refreshStorageDiagnostics()
             }
@@ -322,6 +415,19 @@ struct EngineStatusView: View {
     }
 
     @MainActor
+    private var tabMemoryPolicyFooterText: String {
+        let budget = browserStore.effectiveTabBudget
+        if let idleSeconds = budget.idleHibernationInterval {
+            let idleMinutes = max(1, Int(idleSeconds / 60))
+            if budget.preloadBackgroundTabs {
+                return L("Keeps up to \(budget.maxLiveWebViews) active tabs in memory, auto-sleeps idle background tabs after \(idleMinutes) min, and preloads background links.")
+            } else {
+                return L("Keeps up to \(budget.maxLiveWebViews) active tabs in memory and auto-sleeps idle background tabs after \(idleMinutes) min. Pinned and audible tabs stay awake.")
+            }
+        }
+        return L("Keeps up to \(budget.maxLiveWebViews) active tabs in memory with automatic idle sleep disabled. OS memory warnings can still sleep inactive tabs.")
+    }
+
     private func refreshStorageDiagnostics() async {
         async let diskSnapshot: (freeBytes: Int64?, fileCount: Int) = Task.detached(priority: .utility) {
             (

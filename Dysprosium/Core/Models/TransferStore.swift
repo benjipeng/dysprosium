@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 import SQLite3
 import UIKit
 
@@ -7,16 +8,19 @@ import UIKit
 /// Hardened against iOS `0xdead10cc` via inode-tracked `com.apple.runningboard.can-suspend-locked`
 /// xattr stamping and background `SQLITE_CHECKPOINT_TRUNCATE` flushes.
 public actor TransferStore {
-    nonisolated(unsafe) private let db: OpaquePointer?
+    private static let logger = Logger(subsystem: "com.appautomaton.dysprosium", category: "TransferStore")
+    nonisolated(unsafe) private var db: OpaquePointer?
     nonisolated(unsafe) private var upsertStmt: OpaquePointer?
     nonisolated(unsafe) private var lifecycleObserverTokens: [NSObjectProtocol] = []
-    private let databaseURL: URL
+    private let explicitDatabaseURL: URL?
+    private var resolvedDatabaseURL: URL?
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
     private var protectedInodes: [String: UInt64] = [:]
 
-    public init(databaseURL: URL = LiveContainerEnvironment.stateDatabaseURL) throws {
-        self.databaseURL = databaseURL
+    public init(databaseURL: URL? = nil, deferOpen: Bool = false) throws {
+        self.explicitDatabaseURL = databaseURL
+        self.resolvedDatabaseURL = databaseURL
         let enc = JSONEncoder()
         enc.dateEncodingStrategy = .millisecondsSince1970
         self.encoder = enc
@@ -25,6 +29,21 @@ public actor TransferStore {
         dec.dateDecodingStrategy = .millisecondsSince1970
         self.decoder = dec
 
+        if !deferOpen {
+            let targetURL = databaseURL ?? LiveContainerEnvironment.stateDatabaseURL
+            self.resolvedDatabaseURL = targetURL
+            let opened = try Self.openHandle(at: targetURL)
+            self.db = opened.db
+            self.upsertStmt = opened.upsertStmt
+            self.protectedInodes = opened.protectedInodes
+        }
+
+        self.lifecycleObserverTokens = Self.installLifecycleObservers(for: self)
+    }
+
+    private static func openHandle(
+        at databaseURL: URL
+    ) throws -> (db: OpaquePointer, upsertStmt: OpaquePointer?, protectedInodes: [String: UInt64]) {
         var handle: OpaquePointer?
         let flags = SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX
         let rc = sqlite3_open_v2(databaseURL.path, &handle, flags, nil)
@@ -33,14 +52,13 @@ public actor TransferStore {
             if let handle { sqlite3_close(handle) }
             throw NSError(domain: "Dysprosium.TransferStore", code: Int(rc), userInfo: [NSLocalizedDescriptionKey: msg])
         }
-        self.db = handle
 
-        Self.exec(handle, sql: "PRAGMA journal_mode = WAL;")
-        Self.exec(handle, sql: "PRAGMA auto_vacuum = INCREMENTAL;")
-        Self.exec(handle, sql: "PRAGMA synchronous = NORMAL;")
-        Self.exec(handle, sql: "PRAGMA busy_timeout = 3000;")
-        Self.exec(handle, sql: "PRAGMA journal_size_limit = 8388608;")
-        Self.migrateSchemaIfNeeded(handle)
+        exec(handle, sql: "PRAGMA journal_mode = WAL;")
+        exec(handle, sql: "PRAGMA auto_vacuum = INCREMENTAL;")
+        exec(handle, sql: "PRAGMA synchronous = NORMAL;")
+        exec(handle, sql: "PRAGMA busy_timeout = 3000;")
+        exec(handle, sql: "PRAGMA journal_size_limit = 8388608;")
+        migrateSchemaIfNeeded(handle)
 
         let upsertSQL = """
             INSERT INTO transfer_jobs (id, created_at, updated_at, lifecycle, payload)
@@ -51,12 +69,30 @@ public actor TransferStore {
                 payload = excluded.payload;
             """
         var prepared: OpaquePointer?
-        if sqlite3_prepare_v2(handle, upsertSQL, -1, &prepared, nil) == SQLITE_OK {
-            self.upsertStmt = prepared
+        if sqlite3_prepare_v2(handle, upsertSQL, -1, &prepared, nil) != SQLITE_OK {
+            prepared = nil
         }
 
-        self.protectedInodes = Self.stampSuspendLockedAttributes(at: databaseURL.path, existingInodes: [:], force: true)
-        self.lifecycleObserverTokens = Self.installLifecycleObservers(for: self)
+        let inodes = stampSuspendLockedAttributes(at: databaseURL.path, existingInodes: [:], force: true)
+        return (handle, prepared, inodes)
+    }
+
+    private func ensureOpen() -> OpaquePointer? {
+        if let db {
+            return db
+        }
+        let targetURL = resolvedDatabaseURL ?? explicitDatabaseURL ?? LiveContainerEnvironment.stateDatabaseURL
+        resolvedDatabaseURL = targetURL
+        do {
+            let opened = try Self.openHandle(at: targetURL)
+            self.db = opened.db
+            self.upsertStmt = opened.upsertStmt
+            self.protectedInodes = opened.protectedInodes
+            return opened.db
+        } catch {
+            Self.logger.error("Failed to open transfer store at \(targetURL.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
     }
 
     private static func installLifecycleObservers(for store: TransferStore) -> [NSObjectProtocol] {
@@ -120,7 +156,7 @@ public actor TransferStore {
     }
 
     public func loadAllJobs() -> [TransferJob] {
-        guard let db else { return [] }
+        guard let db = ensureOpen() else { return [] }
         let sql = "SELECT payload FROM transfer_jobs ORDER BY created_at DESC;"
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
@@ -149,6 +185,7 @@ public actor TransferStore {
     }
 
     public func upsert(_ job: TransferJob) {
+        guard ensureOpen() != nil else { return }
         let persistedJob = (job.lifecycle == .completed) ? job.strippingAuthHeaders() : job
         guard let stmt = upsertStmt, let payload = try? encoder.encode(persistedJob) else { return }
         sqlite3_reset(stmt)
@@ -172,7 +209,7 @@ public actor TransferStore {
     }
 
     public func delete(id: UUID) {
-        guard let db else { return }
+        guard let db = ensureOpen() else { return }
         let sql = "DELETE FROM transfer_jobs WHERE id = ?1;"
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
@@ -199,7 +236,7 @@ public actor TransferStore {
     /// Scrubs `Cookie` and `Authorization` headers from persisted transfer records in
     /// `dysprosium_state.sqlite3` (optionally scoped to `matchingProfileID`) and truncates the WAL.
     public func scrubStoredAuthHeaders(matchingProfileID: String? = nil) {
-        guard let db else { return }
+        guard let db = ensureOpen() else { return }
         var updates: [(id: String, payload: Data)] = []
 
         var selectStmt: OpaquePointer?
@@ -253,7 +290,7 @@ public actor TransferStore {
     /// Reclaims deleted/scrubbed SQLite pages, compacts the database file, truncates the WAL,
     /// and re-applies `com.apple.runningboard.can-suspend-locked` xattrs.
     public func reclaimStorage() {
-        guard let db else { return }
+        guard let db = ensureOpen() else { return }
         if let upsertStmt {
             sqlite3_reset(upsertStmt)
             sqlite3_clear_bindings(upsertStmt)
@@ -266,8 +303,9 @@ public actor TransferStore {
     }
 
     private func ensureWALSidecarProtection(force: Bool) {
+        guard let databasePath = resolvedDatabaseURL?.path else { return }
         protectedInodes = Self.stampSuspendLockedAttributes(
-            at: databaseURL.path,
+            at: databasePath,
             existingInodes: protectedInodes,
             force: force
         )

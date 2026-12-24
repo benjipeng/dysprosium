@@ -34,6 +34,7 @@ private struct DysprosiumAppRootScene: View {
     @State private var appearanceStore = DysprosiumAppAppearanceStore.shared
     @State private var languageStore = AppLanguageStore.shared
     @State private var incomingLocalPDFURL: URL?
+    @State private var needsSaveFolderRevalidationOnActive: Bool = false
 
     var body: some View {
         RootWorkspaceView(scheduler: scheduler, incomingLocalPDFURL: $incomingLocalPDFURL)
@@ -55,7 +56,10 @@ private struct DysprosiumAppRootScene: View {
                 }
             }
             .onChange(of: scenePhase) { _, phase in
-                if phase == .active {
+                if phase == .background {
+                    needsSaveFolderRevalidationOnActive = true
+                } else if phase == .active, needsSaveFolderRevalidationOnActive {
+                    needsSaveFolderRevalidationOnActive = false
                     CustomSaveFolderManager.shared.resolveInBackgroundIfNeeded()
                 }
             }

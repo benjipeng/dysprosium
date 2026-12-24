@@ -303,6 +303,22 @@
         }
       }
     },
+    "%lld / %lld · %lld sleeping" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld / %lld · %lld sleeping"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$lld / %2$lld · %3$lld 个休眠"
+          }
+        }
+      }
+    },
     "%lld High Entropy" : {
       "localizations" : {
         "en" : {
@@ -1613,6 +1629,23 @@
         }
       }
     },
+    "Active Scriptlets" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Active Scriptlets"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "生效脚本"
+          }
+        }
+      }
+    },
     "Active Workers" : {
       "localizations" : {
         "en" : {
@@ -1821,6 +1854,22 @@
         }
       }
     },
+    "Add Password" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Add Password"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "添加密码"
+          }
+        }
+      }
+    },
     "Add Site" : {
       "localizations" : {
         "en" : {
@@ -1881,6 +1930,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "广告与追踪器"
+          }
+        }
+      }
+    },
+    "Aggressive" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aggressive"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "强力"
           }
         }
       }
@@ -1961,6 +2027,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "允许"
+          }
+        }
+      }
+    },
+    "Allow Last Blocked Popup" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Allow Last Blocked Popup"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "放行上一个被拦弹窗"
           }
         }
       }
@@ -2253,6 +2336,38 @@
         }
       }
     },
+    "Authenticate to access saved password." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Authenticate to access saved password."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "验证身份以查看已保存密码。"
+          }
+        }
+      }
+    },
+    "Authenticate to export saved passwords." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Authenticate to export saved passwords."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "验证身份以导出已保存密码。"
+          }
+        }
+      }
+    },
     "Authentication" : {
       "localizations" : {
         "en" : {
@@ -2329,6 +2444,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "「自动」会在 iOS 处于深色模式时适配纯浅色网站；「开启」则始终应用所选网页主题。应用内语言切换会立即生效。"
+          }
+        }
+      }
+    },
+    "Autofill Password" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Autofill Password"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "自动填充密码"
           }
         }
       }
@@ -2429,6 +2560,22 @@
         }
       }
     },
+    "Balanced" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Balanced"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "平衡"
+          }
+        }
+      }
+    },
     "Baseline Diff" : {
       "localizations" : {
         "en" : {
@@ -2495,6 +2642,74 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "二进制媒体响应"
+          }
+        }
+      }
+    },
+    "Block" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Block"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "屏蔽"
+          }
+        }
+      }
+    },
+    "Blocked" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Blocked"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已拦截"
+          }
+        }
+      }
+    },
+    "Blocked Hosts" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Blocked Hosts"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已拦截域名"
+          }
+        }
+      }
+    },
+    "Blocked on This Page" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Blocked on This Page"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "本页拦截数"
           }
         }
       }
@@ -2787,6 +3002,23 @@
         }
       }
     },
+    "CSS Injections" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "CSS Injections"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "样式注入"
+          }
+        }
+      }
+    },
     "Cache" : {
       "localizations" : {
         "en" : {
@@ -2815,6 +3047,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "缓存的图片与文件"
+          }
+        }
+      }
+    },
+    "Caching Policy" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Caching Policy"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "缓存策略"
           }
         }
       }
@@ -2975,6 +3223,55 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "变化 (%lld)"
+          }
+        }
+      }
+    },
+    "Check Public IP" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Check Public IP"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "查询公网 IP"
+          }
+        }
+      }
+    },
+    "Checking public IP…" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Checking public IP…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在查询公网 IP…"
+          }
+        }
+      }
+    },
+    "Child" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Child"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "子级"
           }
         }
       }
@@ -4161,6 +4458,22 @@
         }
       }
     },
+    "Copied IP" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copied IP"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已复制 IP"
+          }
+        }
+      }
+    },
     "Copied JSON" : {
       "localizations" : {
         "en" : {
@@ -4225,6 +4538,38 @@
         }
       }
     },
+    "Copy IP" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copy IP"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "复制 IP"
+          }
+        }
+      }
+    },
+    "Copy Image Address" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copy Image Address"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "复制图片地址"
+          }
+        }
+      }
+    },
     "Copy JSON" : {
       "localizations" : {
         "en" : {
@@ -4257,6 +4602,22 @@
         }
       }
     },
+    "Copy Password" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copy Password"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "复制密码"
+          }
+        }
+      }
+    },
     "Copy Source URL" : {
       "localizations" : {
         "en" : {
@@ -4269,6 +4630,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "拷贝源地址"
+          }
+        }
+      }
+    },
+    "Copy Username" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copy Username"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "复制用户名"
           }
         }
       }
@@ -4337,6 +4714,38 @@
         }
       }
     },
+    "Could not determine public IP" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Could not determine public IP"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法获取公网 IP"
+          }
+        }
+      }
+    },
+    "Could not read CSV file." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Could not read CSV file."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法读取 CSV 文件。"
+          }
+        }
+      }
+    },
     "Could not read the selected bookmarks file." : {
       "localizations" : {
         "en" : {
@@ -4381,6 +4790,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "创建"
+          }
+        }
+      }
+    },
+    "Credentials" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Credentials"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "登录凭据"
           }
         }
       }
@@ -4461,6 +4886,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "自定时间…"
+          }
+        }
+      }
+    },
+    "Custom User Rules" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Custom User Rules"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "自定义用户规则"
           }
         }
       }
@@ -4721,6 +5163,22 @@
         }
       }
     },
+    "Delete Password" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Delete Password"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "删除密码"
+          }
+        }
+      }
+    },
     "Delete Profile & Site Data" : {
       "localizations" : {
         "en" : {
@@ -4899,6 +5357,22 @@
         }
       }
     },
+    "Direct" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Direct"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "直连"
+          }
+        }
+      }
+    },
     "Direct MP4" : {
       "localizations" : {
         "en" : {
@@ -4927,6 +5401,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "直链文件自动启用 HTTP 206 并发字节分片；.m3u8 播放列表无损封装为 .mp4；网页链接将在「浏览」中打开。"
+          }
+        }
+      }
+    },
+    "Dismiss" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dismiss"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "关闭"
           }
         }
       }
@@ -5071,6 +5561,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "全部下载（%lld）"
+          }
+        }
+      }
+    },
+    "Download Image" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Download Image"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "下载图片"
           }
         }
       }
@@ -5427,6 +5933,38 @@
         }
       }
     },
+    "Edit Password" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Edit Password"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "编辑密码"
+          }
+        }
+      }
+    },
+    "Edit Password…" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Edit Password…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "编辑密码…"
+          }
+        }
+      }
+    },
     "Edit…" : {
       "localizations" : {
         "en" : {
@@ -5439,6 +5977,57 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "编辑…"
+          }
+        }
+      }
+    },
+    "Element Picker" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Element Picker"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "元素选择器"
+          }
+        }
+      }
+    },
+    "Element Zapper" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Element Zapper"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "元素消除器"
+          }
+        }
+      }
+    },
+    "Elements Hidden" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Elements Hidden"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已隐藏元素"
           }
         }
       }
@@ -5747,6 +6336,22 @@
         }
       }
     },
+    "Export CSV…" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Export CSV…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "导出 CSV…"
+          }
+        }
+      }
+    },
     "Export Downloads Folder…" : {
       "localizations" : {
         "en" : {
@@ -5775,6 +6380,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "存储到「文件」…"
+          }
+        }
+      }
+    },
+    "Exported passwords to CSV." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Exported passwords to CSV."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已导出密码到 CSV。"
           }
         }
       }
@@ -6015,6 +6636,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "文件 › %@"
+          }
+        }
+      }
+    },
+    "Filled password" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Filled password"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已填充密码"
           }
         }
       }
@@ -6403,6 +7040,22 @@
         }
       }
     },
+    "Generate Strong Password" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Generate Strong Password"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "生成强密码"
+          }
+        }
+      }
+    },
     "Global Mode" : {
       "localizations" : {
         "en" : {
@@ -6707,6 +7360,22 @@
         }
       }
     },
+    "Hide Password" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hide Password"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "隐藏密码"
+          }
+        }
+      }
+    },
     "High" : {
       "localizations" : {
         "en" : {
@@ -6883,6 +7552,22 @@
         }
       }
     },
+    "IP" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "IP"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "IP"
+          }
+        }
+      }
+    },
     "Identity" : {
       "localizations" : {
         "en" : {
@@ -6947,6 +7632,22 @@
         }
       }
     },
+    "Import CSV…" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Import CSV…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "导入 CSV…"
+          }
+        }
+      }
+    },
     "Imported %lld bookmarks." : {
       "localizations" : {
         "en" : {
@@ -6977,6 +7678,22 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "Imported %lld, updated %lld." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Imported %lld, updated %lld."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已导入 %lld 条，更新 %lld 条。"
           }
         }
       }
@@ -7189,6 +7906,70 @@
         }
       }
     },
+    "Keep Live" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Keep Live"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "保持活跃"
+          }
+        }
+      }
+    },
+    "Keeps up to %lld active tabs in memory and auto-sleeps idle background tabs after %lld min. Pinned and audible tabs stay awake." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Keeps up to %lld active tabs in memory and auto-sleeps idle background tabs after %lld min. Pinned and audible tabs stay awake."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "最多在内存中保留 %1$lld 个活跃标签页，后台闲置 %2$lld 分钟后自动休眠。已固定和发声播放的标签页会保持活跃。"
+          }
+        }
+      }
+    },
+    "Keeps up to %lld active tabs in memory with automatic idle sleep disabled. OS memory warnings can still sleep inactive tabs." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Keeps up to %lld active tabs in memory with automatic idle sleep disabled. OS memory warnings can still sleep inactive tabs."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "最多在内存中保留 %lld 个活跃标签页，并关闭自动闲置休眠。收到系统内存警告时仍会按需休眠非活跃标签页。"
+          }
+        }
+      }
+    },
+    "Keeps up to %lld active tabs in memory, auto-sleeps idle background tabs after %lld min, and preloads background links." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Keeps up to %lld active tabs in memory, auto-sleeps idle background tabs after %lld min, and preloads background links."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "最多在内存中保留 %1$lld 个活跃标签页，后台闲置 %2$lld 分钟后自动休眠，并在预算内预加载后台打开的链接。"
+          }
+        }
+      }
+    },
     "Language" : {
       "localizations" : {
         "en" : {
@@ -7381,6 +8162,22 @@
         }
       }
     },
+    "Live WebViews" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Live WebViews"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "活跃 WebView"
+          }
+        }
+      }
+    },
     "LiveContainer Guest" : {
       "localizations" : {
         "en" : {
@@ -7525,6 +8322,22 @@
         }
       }
     },
+    "Logins you save while browsing or import from CSV will appear here, encrypted for this profile." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Logins you save while browsing or import from CSV will appear here, encrypted for this profile."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "浏览时保存或从 CSV 导入的登录信息会加密保存在当前配置文件中。"
+          }
+        }
+      }
+    },
     "Low" : {
       "localizations" : {
         "en" : {
@@ -7633,6 +8446,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "管理拦截规则订阅…"
+          }
+        }
+      }
+    },
+    "Manage Passwords…" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Manage Passwords…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "管理密码…"
           }
         }
       }
@@ -7793,6 +8622,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "媒体雷达在此网站仍保持运行。"
+          }
+        }
+      }
+    },
+    "Memory Saver" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Memory Saver"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "省内存"
           }
         }
       }
@@ -8145,6 +8990,54 @@
         }
       }
     },
+    "Network" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Network"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "网络"
+          }
+        }
+      }
+    },
+    "Never" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Never"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "永不"
+          }
+        }
+      }
+    },
+    "Never Saved Websites" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Never Saved Websites"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "永不保存的网站"
+          }
+        }
+      }
+    },
     "New Download" : {
       "localizations" : {
         "en" : {
@@ -8417,6 +9310,22 @@
         }
       }
     },
+    "No Matching Passwords" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No Matching Passwords"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无匹配密码"
+          }
+        }
+      }
+    },
     "No Matching Signals" : {
       "localizations" : {
         "en" : {
@@ -8429,6 +9338,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "无匹配信号"
+          }
+        }
+      }
+    },
+    "No Saved Passwords" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No Saved Passwords"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "暂无已保存密码"
           }
         }
       }
@@ -8737,6 +9662,22 @@
         }
       }
     },
+    "Notes" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Notes"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "备注"
+          }
+        }
+      }
+    },
     "OK" : {
       "localizations" : {
         "en" : {
@@ -9025,6 +9966,38 @@
         }
       }
     },
+    "Open Image in New Tab" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Open Image in New Tab"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在新标签页中打开图片"
+          }
+        }
+      }
+    },
+    "Open Website" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Open Website"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "打开网站"
+          }
+        }
+      }
+    },
     "Open in Background Tab" : {
       "localizations" : {
         "en" : {
@@ -9117,6 +10090,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "可选的移动端 WAP 与横幅广告网络规则"
+          }
+        }
+      }
+    },
+    "Optional notes" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Optional notes"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "备注（可选）"
           }
         }
       }
@@ -9473,6 +10462,23 @@
         }
       }
     },
+    "Parent" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Parent"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "父级"
+          }
+        }
+      }
+    },
     "Password" : {
       "localizations" : {
         "en" : {
@@ -9501,6 +10507,86 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "受密码保护的 PDF"
+          }
+        }
+      }
+    },
+    "Password copied" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Password copied"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已复制密码"
+          }
+        }
+      }
+    },
+    "Password saved" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Password saved"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已保存密码"
+          }
+        }
+      }
+    },
+    "Password updated" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Password updated"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已更新密码"
+          }
+        }
+      }
+    },
+    "Passwords" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Passwords"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "密码"
+          }
+        }
+      }
+    },
+    "Passwords · %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Passwords · %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "密码 · %@"
           }
         }
       }
@@ -9681,6 +10767,23 @@
         }
       }
     },
+    "Pick & Block Element" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pick & Block Element"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "选取并屏蔽元素"
+          }
+        }
+      }
+    },
     "Pick Specific History Date" : {
       "localizations" : {
         "en" : {
@@ -9709,6 +10812,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "固定基准"
+          }
+        }
+      }
+    },
+    "Pin Tab" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pin Tab"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "固定标签页"
           }
         }
       }
@@ -10211,6 +11330,23 @@
         }
       }
     },
+    "Procedural Rules" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Procedural Rules"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "过程式规则"
+          }
+        }
+      }
+    },
     "Profile" : {
       "localizations" : {
         "en" : {
@@ -10319,6 +11455,70 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "配置文件（%1$lld/%2$lld）"
+          }
+        }
+      }
+    },
+    "Proxy" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Proxy"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "代理"
+          }
+        }
+      }
+    },
+    "Public Egress IP" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Public Egress IP"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "公网出口 IP"
+          }
+        }
+      }
+    },
+    "Public IP" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Public IP"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "公网 IP"
+          }
+        }
+      }
+    },
+    "Put Tab to Sleep" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Put Tab to Sleep"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "休眠标签页"
           }
         }
       }
@@ -11125,6 +12325,23 @@
         }
       }
     },
+    "Resources Blocked" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Resources Blocked"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已拦截资源"
+          }
+        }
+      }
+    },
     "Response" : {
       "localizations" : {
         "en" : {
@@ -11185,6 +12402,39 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "返回常规标签页"
+          }
+        }
+      }
+    },
+    "Reveal Password" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reveal Password"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "显示密码"
+          }
+        }
+      }
+    },
+    "Revoke Scriptlet Trust" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Revoke Scriptlet Trust"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "撤销脚本信任"
           }
         }
       }
@@ -11429,6 +12679,39 @@
         }
       }
     },
+    "Save Password?" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Save Password?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "保存密码？"
+          }
+        }
+      }
+    },
+    "Save Rules" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Save Rules"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "保存规则"
+          }
+        }
+      }
+    },
     "Save as PDF…" : {
       "localizations" : {
         "en" : {
@@ -11489,6 +12772,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "已保存 %@"
+          }
+        }
+      }
+    },
+    "Saved Passwords" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Saved Passwords"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已保存的密码"
           }
         }
       }
@@ -11633,6 +12932,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "搜索或输入网站名称"
+          }
+        }
+      }
+    },
+    "Search websites or usernames" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Search websites or usernames"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "搜索网站或用户名"
           }
         }
       }
@@ -11925,6 +13240,40 @@
         }
       }
     },
+    "Shield Active" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Shield Active"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "防护已开启"
+          }
+        }
+      }
+    },
+    "Shield Off" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Shield Off"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "防护已关闭"
+          }
+        }
+      }
+    },
     "Shield On" : {
       "localizations" : {
         "en" : {
@@ -12165,6 +13514,23 @@
         }
       }
     },
+    "Site Shield" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Site Shield"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "站点防护"
+          }
+        }
+      }
+    },
     "Size" : {
       "localizations" : {
         "en" : {
@@ -12177,6 +13543,70 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "大小"
+          }
+        }
+      }
+    },
+    "Sleep Background Tabs" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sleep Background Tabs"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "休眠后台标签页"
+          }
+        }
+      }
+    },
+    "Sleep Background Tabs (%lld)" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sleep Background Tabs (%lld)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "休眠后台标签页（%lld）"
+          }
+        }
+      }
+    },
+    "Sleeping" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sleeping"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "休眠中"
+          }
+        }
+      }
+    },
+    "Sleeping · Click to restore" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sleeping · Click to restore"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "休眠中 · 点击恢复"
           }
         }
       }
@@ -12661,6 +14091,22 @@
         }
       }
     },
+    "Tab Memory & Caching" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tab Memory & Caching"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "标签内存与缓存"
+          }
+        }
+      }
+    },
     "Tab Overview" : {
       "localizations" : {
         "en" : {
@@ -12721,6 +14167,40 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "标签页（%lld）"
+          }
+        }
+      }
+    },
+    "Tap an element to block" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tap an element to block"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "点选要屏蔽的元素"
+          }
+        }
+      }
+    },
+    "Tap elements to hide" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tap elements to hide"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "点选要隐藏的元素"
           }
         }
       }
@@ -12805,6 +14285,22 @@
         }
       }
     },
+    "The web page process terminated unexpectedly. Reload to try again." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The web page process terminated unexpectedly. Reload to try again."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "网页进程意外终止，请重新加载以重试。"
+          }
+        }
+      }
+    },
     "Theme Preset" : {
       "localizations" : {
         "en" : {
@@ -12849,6 +14345,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "此 PDF 文稿不包含内嵌目录大纲。"
+          }
+        }
+      }
+    },
+    "This Site" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This Site"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "当前站点"
           }
         }
       }
@@ -13029,6 +14542,22 @@
         }
       }
     },
+    "Title (optional)" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Title (optional)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "标题（可选）"
+          }
+        }
+      }
+    },
     "Today" : {
       "localizations" : {
         "en" : {
@@ -13189,6 +14718,40 @@
         }
       }
     },
+    "Trust Scriptlets" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Trust Scriptlets"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "信任脚本"
+          }
+        }
+      }
+    },
+    "Trusted" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Trusted"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已信任"
+          }
+        }
+      }
+    },
     "Try Again" : {
       "localizations" : {
         "en" : {
@@ -13233,6 +14796,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "尝试在 %@ 暂停拦截"
+          }
+        }
+      }
+    },
+    "Try a different website or username." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Try a different website or username."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请尝试其他网站或用户名。"
           }
         }
       }
@@ -13381,6 +14960,23 @@
         }
       }
     },
+    "Undo" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Undo"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "撤销"
+          }
+        }
+      }
+    },
     "Ungroup Folder (Keep Sites)" : {
       "localizations" : {
         "en" : {
@@ -13409,6 +15005,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "解锁文稿"
+          }
+        }
+      }
+    },
+    "Unpin Tab" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unpin Tab"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "取消固定标签页"
           }
         }
       }
@@ -13461,6 +15073,40 @@
         }
       }
     },
+    "Unsupported Lines" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unsupported Lines"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "不支持的行"
+          }
+        }
+      }
+    },
+    "Untrusted" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Untrusted"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未信任"
+          }
+        }
+      }
+    },
     "Untrusted Local Certificate" : {
       "localizations" : {
         "en" : {
@@ -13473,6 +15119,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "不受信任的本地证书"
+          }
+        }
+      }
+    },
+    "Update" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Update"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "更新"
           }
         }
       }
@@ -13505,6 +15167,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "立即更新规则列表"
+          }
+        }
+      }
+    },
+    "Update Password?" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Update Password?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "更新密码？"
           }
         }
       }
@@ -13589,6 +15267,38 @@
         }
       }
     },
+    "Username copied" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Username copied"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已复制用户名"
+          }
+        }
+      }
+    },
+    "Username or Email" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Username or Email"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "用户名或邮箱"
+          }
+        }
+      }
+    },
     "VISITOR ID · FPJS v%@" : {
       "localizations" : {
         "en" : {
@@ -13601,6 +15311,40 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "访客 ID · FPJS v%@"
+          }
+        }
+      }
+    },
+    "Valid Rules" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Valid Rules"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "有效规则"
+          }
+        }
+      }
+    },
+    "Validation Summary" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Validation Summary"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "校验摘要"
           }
         }
       }
@@ -13681,6 +15425,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "访客 ID 较基准已轮换"
+          }
+        }
+      }
+    },
+    "Wake Tab" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wake Tab"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "唤醒标签页"
           }
         }
       }
@@ -13873,6 +15633,38 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "面向 WebKit 优化的追踪器、统计像素与指纹脚本防护"
+          }
+        }
+      }
+    },
+    "Website" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Website"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "网站"
+          }
+        }
+      }
+    },
+    "Website (e.g. github.com)" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Website (e.g. github.com)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "网站（例如 github.com）"
           }
         }
       }
@@ -14081,6 +15873,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "您现有的标签页、书签与历史记录仍保留在「%@」中。"
+          }
+        }
+      }
+    },
+    "Zap Element" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zap Element"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "临时消除元素"
           }
         }
       }

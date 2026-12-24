@@ -182,26 +182,32 @@ public final class MediaCaptureCoordinator {
     private static let maxPendingCandidates = 24
     private static let maxCapturedManifests = 24
     private static let maxConcurrentProbes = 3
+    /// Upper bounds so long-lived SPAs (infinite feeds, live channels) cannot grow per-tab state unboundedly.
+    private static let maxRetainedCandidates = 64
+    private static let maxTrackedFrameOrigins = 32
+    private static let maxCapturedManifestBytes = 512 * 1024
 
-    private weak var webView: WKWebView?
+    @ObservationIgnored private weak var webView: WKWebView?
     private let candidateProberOverride: CandidateProber?
     private let youTubeResolver: YouTubeGroupResolver
     private let cookieProviderOverride: CookieProvider?
     private let inPageManifestFetcherOverride: InPageManifestFetcher?
 
-    private var generation: UInt64 = 0
-    private var enrichmentTask: Task<Void, Never>?
+    @ObservationIgnored private var generation: UInt64 = 0
+    @ObservationIgnored private var enrichmentTask: Task<Void, Never>?
     private var inFlightProbeCancellers: [String: () -> Void] = [:]
-    private var isEnrichingPending: Bool = false
+    @ObservationIgnored private var isEnrichingPending: Bool = false
 
-    private var seenCanonicalURLs: Set<String> = []
-    private var capturedManifests: [String: StreamMetadataProber.CapturedManifest] = [:]
-    private var frameInfoByOrigin: [String: WKFrameInfo] = [:]
-    private var seenYouTubeVideoIDs: Set<String> = []
-    private var pendingYouTubeVideoIDs: [String] = []
-    private var pendingSniffItems: [PendingSniffItem] = []
-    private var userToggledGroupIDs: Set<String> = []
-    private var candidateEvidenceVersions: [String: UInt64] = [:]
+    @ObservationIgnored private var seenCanonicalURLs: Set<String> = []
+    @ObservationIgnored private var capturedManifests: [String: StreamMetadataProber.CapturedManifest] = [:]
+    @ObservationIgnored private var frameInfoByOrigin: [String: WKFrameInfo] = [:]
+    /// Insertion order for `frameInfoByOrigin` FIFO eviction.
+    @ObservationIgnored private var frameOriginOrder: [String] = []
+    @ObservationIgnored private var seenYouTubeVideoIDs: Set<String> = []
+    @ObservationIgnored private var pendingYouTubeVideoIDs: [String] = []
+    @ObservationIgnored private var pendingSniffItems: [PendingSniffItem] = []
+    @ObservationIgnored private var userToggledGroupIDs: Set<String> = []
+    @ObservationIgnored private var candidateEvidenceVersions: [String: UInt64] = [:]
 
     public init(
         webView: WKWebView? = nil,
@@ -224,6 +230,14 @@ public final class MediaCaptureCoordinator {
 
     public func attach(webView: WKWebView) {
         self.webView = webView
+    }
+
+    /// Detaches the dying `WKWebView` and clears cached `WKFrameInfo` handles tied to that instance
+    /// so hibernated/recreated tabs never invoke JS against stale frames from a destroyed WebView.
+    public func detachWebView() {
+        self.webView = nil
+        self.frameInfoByOrigin.removeAll()
+        self.frameOriginOrder.removeAll()
     }
 
     // MARK: - Reset & Cancellation
@@ -249,6 +263,7 @@ public final class MediaCaptureCoordinator {
         seenCanonicalURLs.removeAll()
         capturedManifests.removeAll()
         frameInfoByOrigin.removeAll()
+        frameOriginOrder.removeAll()
         seenYouTubeVideoIDs.removeAll()
         userToggledGroupIDs.removeAll()
         candidateEvidenceVersions.removeAll()
@@ -269,11 +284,23 @@ public final class MediaCaptureCoordinator {
     public func registerFrameInfo(_ frameInfo: WKFrameInfo, reportedOrigin: String? = nil) {
         if let frameURL = frameInfo.request.url,
            let key = Self.originKey(for: frameURL) {
-            frameInfoByOrigin[key] = frameInfo
+            storeFrameInfo(frameInfo, forOrigin: key)
         }
         if let origStr = reportedOrigin?.trimmingCharacters(in: CharacterSet(charactersIn: "/ ")).lowercased(),
            origStr.hasPrefix("http://") || origStr.hasPrefix("https://") {
-            frameInfoByOrigin[origStr] = frameInfo
+            storeFrameInfo(frameInfo, forOrigin: origStr)
+        }
+    }
+
+    /// Keeps the newest frame handle per origin; evicts the oldest-registered origin beyond the cap.
+    private func storeFrameInfo(_ frameInfo: WKFrameInfo, forOrigin key: String) {
+        if frameInfoByOrigin.updateValue(frameInfo, forKey: key) != nil {
+            return
+        }
+        frameOriginOrder.append(key)
+        while frameOriginOrder.count > Self.maxTrackedFrameOrigins {
+            let evicted = frameOriginOrder.removeFirst()
+            frameInfoByOrigin.removeValue(forKey: evicted)
         }
     }
 
@@ -361,6 +388,8 @@ public final class MediaCaptureCoordinator {
     }
 
     private func storeCapturedManifest(_ manifest: String, forKey key: String, finalURL: URL) {
+        // Oversized playlists are not cached in RAM; probes fall back to fetching them on demand.
+        guard manifest.utf8.count <= Self.maxCapturedManifestBytes else { return }
         let entry = StreamMetadataProber.CapturedManifest(text: manifest, finalURL: finalURL)
         if capturedManifests.count < Self.maxCapturedManifests || capturedManifests[key] != nil {
             capturedManifests[key] = entry
@@ -696,6 +725,14 @@ public final class MediaCaptureCoordinator {
                 return lhs.qualityScore > rhs.qualityScore
             }
             return lhs.discoveredAt > rhs.discoveredAt
+        }
+        if candidates.count > Self.maxRetainedCandidates {
+            // Drop the lowest-ranked (lowest quality, then oldest) tail. Their URLs stay in
+            // `seenCanonicalURLs`, so the same evicted stream is not re-added on every repeat sniff.
+            candidates.removeLast(candidates.count - Self.maxRetainedCandidates)
+            if !candidates.contains(where: { $0.id == candidate.id }) {
+                return true
+            }
         }
 
         if pendingSniffItems.count < Self.maxPendingCandidates {

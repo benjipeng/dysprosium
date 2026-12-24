@@ -750,7 +750,8 @@ final class RangeEngineTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(controller.userScripts.count, 3)
 
         blocker2.installUserScripts(on: controller, shieldEnabled: false, forHost: "clean-site.test")
-        XCTAssertLessThanOrEqual(controller.userScripts.count, 4) // optional 0-frame FingerprintShield + optional macOS UA + optional DarkReader + streamInterceptor (0 ad-block scriptlets)
+        XCTAssertLessThanOrEqual(controller.userScripts.count, 6) // optional 0-frame FingerprintShield + optional DarkReader + streamInterceptor + topFrameMediaDOMScanner + isolated .defaultClient password/context probes (0 ad-block scriptlets)
+        XCTAssertFalse(controller.userScripts.contains { $0.source.contains("__dysprosiumScriptletsApplied") })
 
         // Verify official Dark Reader 4.9.135 Dynamic Engine bundle, dark-sites.config, and per-host dynamic-theme-fixes splitting
         XCTAssertTrue(DarkReaderEngine.shared.isKnownNativeDarkHost("netflix.com"))
@@ -852,7 +853,7 @@ final class RangeEngineTests: XCTestCase {
         ]).write(to: legacyHistoryJSON)
 
         let store = BrowserSQLiteStore(stateDirectory: tempDir)
-        XCTAssertEqual(store.schemaVersion, 4)
+        XCTAssertEqual(store.schemaVersion, BrowserSQLiteStore.currentSchemaVersion)
         XCTAssertTrue(FileManager.default.fileExists(atPath: tempDir.appendingPathComponent("favorites_backup.json").path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: legacyFoldersJSON.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: legacyBookmarksJSON.path))

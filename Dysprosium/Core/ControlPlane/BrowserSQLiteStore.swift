@@ -95,6 +95,20 @@ public struct PersistedOpenTab: Identifiable, Equatable, Sendable {
     public var title: String
     public var sortOrder: Double
     public var isActive: Bool
+    public var isPinned: Bool
+    public var interactionStateData: Data?
+    /// When true and `interactionStateData == nil`, `saveOpenTabs` carries forward any existing
+    /// on-disk `interaction_state` blob for this tab ID inside the same transaction so routine
+    /// foreground metadata saves do not erase previously flushed back/forward stacks.
+    public var preserveExistingInteractionState: Bool
+    /// True when `loadOpenTabs(includeInteractionState: false)` skipped a non-empty on-disk
+    /// `interaction_state` blob; fetch it on demand via `loadOpenTabInteractionState(tabID:expectedURL:)`.
+    public var isInteractionStateDeferred: Bool = false
+
+    /// True when this tab has serialized back/forward state, either inline or deferred on disk.
+    public var hasPersistedInteractionState: Bool {
+        isInteractionStateDeferred || (interactionStateData?.isEmpty == false)
+    }
 
     public init(
         id: UUID,
@@ -102,7 +116,10 @@ public struct PersistedOpenTab: Identifiable, Equatable, Sendable {
         urlString: String,
         title: String,
         sortOrder: Double,
-        isActive: Bool
+        isActive: Bool,
+        isPinned: Bool = false,
+        interactionStateData: Data? = nil,
+        preserveExistingInteractionState: Bool = false
     ) {
         self.id = id
         self.profileID = profileID
@@ -110,6 +127,9 @@ public struct PersistedOpenTab: Identifiable, Equatable, Sendable {
         self.title = title
         self.sortOrder = sortOrder
         self.isActive = isActive
+        self.isPinned = isPinned
+        self.interactionStateData = interactionStateData
+        self.preserveExistingInteractionState = preserveExistingInteractionState
     }
 }
 
@@ -151,12 +171,12 @@ public struct SiteRuleRecord: Equatable, Sendable {
 }
 
 /// Unified Safari `History.db` / Firefox `places.sqlite`-architecture relational storage engine (`browser.sqlite3`).
-/// - Governed by transactional `PRAGMA user_version` migrations (`currentSchemaVersion = 4`).
+/// - Governed by transactional `PRAGMA user_version` migrations (`currentSchemaVersion = 5`).
 /// - Isolates `places`/`history_visits`, `favorite_folders`/`favorites`, `open_tabs`, and `site_rules` by `profile_id`.
 /// - Normalizes `places` (canonical URL dictionary + `visit_count` frecency) and `history_visits` (~24 bytes/visit).
 /// - Uses Apple `libsqlite3` native `FTS5(tokenize='trigram case_sensitive 0')` external-content index (`0` duplicate string bloat).
 public final class BrowserSQLiteStore: @unchecked Sendable {
-    public static let currentSchemaVersion: Int32 = 4
+    public static let currentSchemaVersion: Int32 = 5
     public static let maxRetainedVisits = 50_000
 
     private struct ProfileFavoritesBucket: Codable {
@@ -238,7 +258,9 @@ public final class BrowserSQLiteStore: @unchecked Sendable {
         self.db = handle
         Self.exec(handle, sql: "PRAGMA auto_vacuum = INCREMENTAL;")
         Self.exec(handle, sql: "PRAGMA journal_mode = WAL;")
-        Self.exec(handle, sql: "PRAGMA synchronous = FULL;")
+        // WAL + NORMAL stays crash-consistent (a power loss can only drop the last un-checkpointed commits)
+        // while skipping an `fsync` per transaction on every history/tab write.
+        Self.exec(handle, sql: "PRAGMA synchronous = NORMAL;")
         Self.exec(handle, sql: "PRAGMA busy_timeout = 3000;")
         Self.exec(handle, sql: "PRAGMA journal_size_limit = 8388608;")
         Self.exec(handle, sql: "PRAGMA foreign_keys = ON;")
@@ -381,7 +403,8 @@ public final class BrowserSQLiteStore: @unchecked Sendable {
                 CREATE TRIGGER IF NOT EXISTS trg_places_ad AFTER DELETE ON places BEGIN
                     INSERT INTO places_fts(places_fts, rowid, title, url) VALUES ('delete', old.id, old.title, old.url);
                 END;
-                CREATE TRIGGER IF NOT EXISTS trg_places_au AFTER UPDATE OF title, url ON places BEGIN
+                CREATE TRIGGER IF NOT EXISTS trg_places_au AFTER UPDATE OF title, url ON places
+                WHEN old.title IS NOT new.title OR old.url IS NOT new.url BEGIN
                     INSERT INTO places_fts(places_fts, rowid, title, url) VALUES ('delete', old.id, old.title, old.url);
                     INSERT INTO places_fts(rowid, title, url) VALUES (new.id, new.title, new.url);
                 END;
@@ -447,7 +470,9 @@ public final class BrowserSQLiteStore: @unchecked Sendable {
                     url TEXT NOT NULL,
                     title TEXT NOT NULL,
                     sort_order REAL NOT NULL,
-                    is_active INTEGER NOT NULL DEFAULT 0
+                    is_active INTEGER NOT NULL DEFAULT 0,
+                    is_pinned INTEGER NOT NULL DEFAULT 0,
+                    interaction_state BLOB
                 );
                 CREATE INDEX IF NOT EXISTS idx_open_tabs_profile_order
                     ON open_tabs(profile_id, sort_order ASC);
@@ -463,7 +488,7 @@ public final class BrowserSQLiteStore: @unchecked Sendable {
                     PRIMARY KEY (profile_id, host)
                 );
 
-                PRAGMA user_version = 4;
+                PRAGMA user_version = 5;
                 COMMIT;
                 """)
             seedDefaultProfileIfMissing(db)
@@ -576,7 +601,8 @@ public final class BrowserSQLiteStore: @unchecked Sendable {
                     CREATE TRIGGER IF NOT EXISTS trg_places_ad AFTER DELETE ON places BEGIN
                         INSERT INTO places_fts(places_fts, rowid, title, url) VALUES ('delete', old.id, old.title, old.url);
                     END;
-                    CREATE TRIGGER IF NOT EXISTS trg_places_au AFTER UPDATE OF title, url ON places BEGIN
+                    CREATE TRIGGER IF NOT EXISTS trg_places_au AFTER UPDATE OF title, url ON places
+                    WHEN old.title IS NOT new.title OR old.url IS NOT new.url BEGIN
                         INSERT INTO places_fts(places_fts, rowid, title, url) VALUES ('delete', old.id, old.title, old.url);
                         INSERT INTO places_fts(rowid, title, url) VALUES (new.id, new.title, new.url);
                     END;
@@ -646,6 +672,21 @@ public final class BrowserSQLiteStore: @unchecked Sendable {
             }
             _ = exec(db, sql: "PRAGMA foreign_keys = ON;")
         }
+        if version < 5 {
+            var migrationOK = exec(db, sql: "BEGIN IMMEDIATE TRANSACTION;")
+            if migrationOK && !tableHasColumn(db, table: "open_tabs", column: "is_pinned") {
+                migrationOK = exec(db, sql: "ALTER TABLE open_tabs ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0;")
+            }
+            if migrationOK && !tableHasColumn(db, table: "open_tabs", column: "interaction_state") {
+                migrationOK = exec(db, sql: "ALTER TABLE open_tabs ADD COLUMN interaction_state BLOB;")
+            }
+            if migrationOK {
+                migrationOK = exec(db, sql: "PRAGMA user_version = 5; COMMIT;")
+            }
+            if !migrationOK {
+                _ = exec(db, sql: "ROLLBACK;")
+            }
+        }
 
         // Idempotent self-heal for any pre-release v4 database created before `history_visits.profile_id`.
         if !tableHasColumn(db, table: "history_visits", column: "profile_id") {
@@ -667,7 +708,40 @@ public final class BrowserSQLiteStore: @unchecked Sendable {
                 _ = exec(db, sql: "ROLLBACK;")
             }
         }
+        upgradePlacesUpdateTriggerIfNeeded(db)
         seedDefaultProfileIfMissing(db)
+    }
+
+    /// Idempotently rewrites a pre-existing `trg_places_au` that lacks the `WHEN` guard, so repeat visits
+    /// (which rewrite `places.title`/`url` with identical values) stop issuing FTS5 delete + reinsert pairs.
+    /// Leaves databases without the trigger untouched and keeps `user_version` at `currentSchemaVersion`.
+    private static func upgradePlacesUpdateTriggerIfNeeded(_ db: OpaquePointer) {
+        var stmt: OpaquePointer?
+        var existingSQL: String?
+        if sqlite3_prepare_v2(
+            db,
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_places_au';",
+            -1,
+            &stmt,
+            nil
+        ) == SQLITE_OK, sqlite3_step(stmt) == SQLITE_ROW {
+            existingSQL = columnText(stmt, index: 0)
+        }
+        sqlite3_finalize(stmt)
+        guard let existingSQL, !existingSQL.uppercased().contains("WHEN") else { return }
+        let ok = exec(db, sql: """
+            BEGIN IMMEDIATE TRANSACTION;
+            DROP TRIGGER IF EXISTS trg_places_au;
+            CREATE TRIGGER trg_places_au AFTER UPDATE OF title, url ON places
+            WHEN old.title IS NOT new.title OR old.url IS NOT new.url BEGIN
+                INSERT INTO places_fts(places_fts, rowid, title, url) VALUES ('delete', old.id, old.title, old.url);
+                INSERT INTO places_fts(rowid, title, url) VALUES (new.id, new.title, new.url);
+            END;
+            COMMIT;
+            """)
+        if !ok {
+            _ = exec(db, sql: "ROLLBACK;")
+        }
     }
 
     private static func seedDefaultProfileIfMissing(_ db: OpaquePointer) {
@@ -1075,12 +1149,15 @@ public final class BrowserSQLiteStore: @unchecked Sendable {
 
     // MARK: - History Write Path (`places` + `history_visits`)
 
+    /// Records a page visit and returns `true` only when a brand-new `history_visits` row was inserted
+    /// (first visit to this place on this calendar day), so callers can skip recounting on repeat visits.
+    @discardableResult
     public func recordVisit(
         url: URL,
         title: String,
         visitedAt: Date = Date(),
         profileID: String = BrowserProfile.defaultID
-    ) {
+    ) -> Bool {
         let urlStr = url.absoluteString
         let urlKey = Self.normalizeURLKey(urlStr)
         let normalizedHost = url.host().map { LiveContainerEnvironment.HostNormalizer.normalize($0) } ?? ""
@@ -1091,10 +1168,10 @@ public final class BrowserSQLiteStore: @unchecked Sendable {
 
         lock.lock()
         defer { lock.unlock() }
-        guard let db = ensureOpenLocked() else { return }
+        guard let db = ensureOpenLocked() else { return false }
 
         Self.exec(db, sql: "BEGIN IMMEDIATE TRANSACTION;")
-        upsertVisitLocked(
+        let inserted = upsertVisitLocked(
             db: db,
             profileID: profileID,
             visitID: UUID().uuidString,
@@ -1105,13 +1182,17 @@ public final class BrowserSQLiteStore: @unchecked Sendable {
             dayYMD: dayYMD,
             visitedMs: visitedMs
         )
-        insertCounter &+= 1
+        // Only new rows can push a profile past `maxRetainedVisits`; same-day repeats never grow the table.
+        if inserted {
+            insertCounter &+= 1
+        }
         if insertCounter >= 250 {
             insertCounter = 0
             pruneOverflowLocked(db, profileID: profileID)
         }
         Self.exec(db, sql: "COMMIT;")
         ensureWALSidecarProtectionLocked()
+        return inserted
     }
 
     public func bulkInsertHistory(
@@ -1146,6 +1227,9 @@ public final class BrowserSQLiteStore: @unchecked Sendable {
         ensureWALSidecarProtectionLocked()
     }
 
+    /// Upserts `places` + `history_visits` and returns `true` when a new `history_visits` row was inserted
+    /// (as opposed to bumping `visited_at_ms` on an existing same-day row).
+    @discardableResult
     private func upsertVisitLocked(
         db: OpaquePointer,
         profileID: String,
@@ -1156,7 +1240,7 @@ public final class BrowserSQLiteStore: @unchecked Sendable {
         title: String,
         dayYMD: Int64,
         visitedMs: Int64
-    ) {
+    ) -> Bool {
         let placeSQL = """
             INSERT INTO places (profile_id, url_key, url, host, title, visit_count, last_visited_at_ms)
             VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)
@@ -1189,7 +1273,17 @@ public final class BrowserSQLiteStore: @unchecked Sendable {
             }
         }
         sqlite3_finalize(idStmt)
-        guard placeID > 0 else { return }
+        guard placeID > 0 else { return false }
+
+        // `UNIQUE(day_ymd, place_id)` index probe: distinguishes insert from same-day update without `COUNT(*)`.
+        var existsStmt: OpaquePointer?
+        var visitAlreadyExists = false
+        if sqlite3_prepare_v2(db, "SELECT 1 FROM history_visits WHERE day_ymd = ?1 AND place_id = ?2 LIMIT 1;", -1, &existsStmt, nil) == SQLITE_OK {
+            sqlite3_bind_int64(existsStmt, 1, dayYMD)
+            sqlite3_bind_int64(existsStmt, 2, placeID)
+            visitAlreadyExists = (sqlite3_step(existsStmt) == SQLITE_ROW)
+        }
+        sqlite3_finalize(existsStmt)
 
         let visitSQL = """
             INSERT INTO history_visits (id, place_id, profile_id, day_ymd, visited_at_ms)
@@ -1199,15 +1293,17 @@ public final class BrowserSQLiteStore: @unchecked Sendable {
                 visited_at_ms = MAX(history_visits.visited_at_ms, excluded.visited_at_ms);
             """
         var vStmt: OpaquePointer?
+        var stepResult = SQLITE_ERROR
         if sqlite3_prepare_v2(db, visitSQL, -1, &vStmt, nil) == SQLITE_OK {
             Self.bindText(vStmt, index: 1, value: visitID)
             sqlite3_bind_int64(vStmt, 2, placeID)
             Self.bindText(vStmt, index: 3, value: profileID)
             sqlite3_bind_int64(vStmt, 4, dayYMD)
             sqlite3_bind_int64(vStmt, 5, visitedMs)
-            _ = sqlite3_step(vStmt)
+            stepResult = sqlite3_step(vStmt)
         }
         sqlite3_finalize(vStmt)
+        return stepResult == SQLITE_DONE && !visitAlreadyExists
     }
 
     public func deleteEntry(id: String) {
@@ -1251,6 +1347,12 @@ public final class BrowserSQLiteStore: @unchecked Sendable {
             _ = sqlite3_step(stmt)
         }
         sqlite3_finalize(stmt)
+        var stateStmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "UPDATE open_tabs SET interaction_state = NULL WHERE profile_id = ?1;", -1, &stateStmt, nil) == SQLITE_OK {
+            Self.bindText(stateStmt, index: 1, value: profileID)
+            _ = sqlite3_step(stateStmt)
+        }
+        sqlite3_finalize(stateStmt)
         Self.exec(db, sql: "COMMIT;")
         _ = sqlite3_wal_checkpoint_v2(db, nil, SQLITE_CHECKPOINT_TRUNCATE, nil, nil)
         ensureWALSidecarProtectionLocked(force: true)
@@ -1929,17 +2031,21 @@ public final class BrowserSQLiteStore: @unchecked Sendable {
 
     // MARK: - Open Standard Tabs Session Persistence (`open_tabs`)
 
-    public func loadOpenTabs(profileID: String? = nil) -> [PersistedOpenTab] {
+    /// Loads persisted open tabs. Pass `includeInteractionState: false` to skip reading `interaction_state`
+    /// BLOBs (up to 512 KB each); such records report `isInteractionStateDeferred` when a blob exists on disk.
+    public func loadOpenTabs(profileID: String? = nil, includeInteractionState: Bool = true) -> [PersistedOpenTab] {
         lock.lock()
         defer { lock.unlock() }
         guard let db = ensureOpenLocked() else { return [] }
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
+        // `IS NOT NULL` never materializes the BLOB payload (empty blobs are always bound as NULL).
+        let stateColumn = includeInteractionState ? "interaction_state" : "(interaction_state IS NOT NULL)"
         let sql: String
         if profileID != nil {
-            sql = "SELECT id, profile_id, url, title, sort_order, is_active FROM open_tabs WHERE profile_id = ?1 ORDER BY sort_order ASC;"
+            sql = "SELECT id, profile_id, url, title, sort_order, is_active, is_pinned, \(stateColumn) FROM open_tabs WHERE profile_id = ?1 ORDER BY sort_order ASC;"
         } else {
-            sql = "SELECT id, profile_id, url, title, sort_order, is_active FROM open_tabs ORDER BY profile_id ASC, sort_order ASC;"
+            sql = "SELECT id, profile_id, url, title, sort_order, is_active, is_pinned, \(stateColumn) FROM open_tabs ORDER BY profile_id ASC, sort_order ASC;"
         }
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
         if let profileID {
@@ -1950,48 +2056,166 @@ public final class BrowserSQLiteStore: @unchecked Sendable {
         while sqlite3_step(stmt) == SQLITE_ROW {
             guard let uuid = UUID(uuidString: Self.columnText(stmt, index: 0)) else { continue }
             let pid = Self.columnText(stmt, index: 1)
-            tabs.append(
-                PersistedOpenTab(
-                    id: uuid,
-                    profileID: pid.isEmpty ? BrowserProfile.defaultID : pid,
-                    urlString: Self.columnText(stmt, index: 2),
-                    title: Self.columnText(stmt, index: 3),
-                    sortOrder: sqlite3_column_double(stmt, 4),
-                    isActive: sqlite3_column_int(stmt, 5) != 0
-                )
+            var record = PersistedOpenTab(
+                id: uuid,
+                profileID: pid.isEmpty ? BrowserProfile.defaultID : pid,
+                urlString: Self.columnText(stmt, index: 2),
+                title: Self.columnText(stmt, index: 3),
+                sortOrder: sqlite3_column_double(stmt, 4),
+                isActive: sqlite3_column_int(stmt, 5) != 0,
+                isPinned: sqlite3_column_int(stmt, 6) != 0,
+                interactionStateData: includeInteractionState ? Self.columnOptionalBlob(stmt, index: 7) : nil
             )
+            if !includeInteractionState {
+                record.isInteractionStateDeferred = sqlite3_column_int(stmt, 7) != 0
+            }
+            tabs.append(record)
         }
         return tabs
     }
 
-    /// Replaces persisted open tabs strictly for `profileID` (`DELETE FROM open_tabs WHERE profile_id = ?1`),
-    /// preventing sibling LiveContainer hosts or active-profile writes from clobbering dormant profiles' tabs.
+    /// Lazily fetches one tab's serialized `interaction_state` (single primary-key lookup), returning `nil`
+    /// when the row is gone, has no blob, or now points at a different URL than `expectedURL`.
+    public func loadOpenTabInteractionState(tabID: UUID, expectedURL: String) -> Data? {
+        guard !expectedURL.isEmpty else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        guard let db = ensureOpenLocked() else { return nil }
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(
+            db,
+            "SELECT interaction_state FROM open_tabs WHERE id = ?1 AND url = ?2 AND interaction_state IS NOT NULL;",
+            -1,
+            &stmt,
+            nil
+        ) == SQLITE_OK else { return nil }
+        Self.bindText(stmt, index: 1, value: tabID.uuidString)
+        Self.bindText(stmt, index: 2, value: expectedURL)
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        return Self.columnOptionalBlob(stmt, index: 0)
+    }
+
+    /// Replaces persisted open tabs strictly for `profileID`, preventing sibling LiveContainer hosts or
+    /// active-profile writes from clobbering dormant profiles' tabs.
+    /// Upserts rows in place (no full-table BLOB read/delete/reinsert churn), then deletes only this profile's
+    /// stale rows. `interaction_state` resolves per row inside SQLite:
+    /// explicit blob wins; otherwise `preserveExistingInteractionState` carries the on-disk blob forward
+    /// only while the row still points at the same non-empty URL in the same profile; otherwise NULL.
     public func saveOpenTabs(_ tabs: [PersistedOpenTab], forProfileID profileID: String) {
         lock.lock()
         defer { lock.unlock() }
         guard let db = ensureOpenLocked() else { return }
         Self.exec(db, sql: "BEGIN IMMEDIATE TRANSACTION;")
-        var delStmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, "DELETE FROM open_tabs WHERE profile_id = ?1;", -1, &delStmt, nil) == SQLITE_OK {
-            Self.bindText(delStmt, index: 1, value: profileID)
-            _ = sqlite3_step(delStmt)
-        }
-        sqlite3_finalize(delStmt)
 
-        let sql = "INSERT INTO open_tabs (id, profile_id, url, title, sort_order, is_active) VALUES (?1, ?2, ?3, ?4, ?5, ?6);"
+        let upsertSQL = """
+            INSERT INTO open_tabs (id, profile_id, url, title, sort_order, is_active, is_pinned, interaction_state)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            ON CONFLICT(id) DO UPDATE SET
+                profile_id = excluded.profile_id,
+                url = excluded.url,
+                title = excluded.title,
+                sort_order = excluded.sort_order,
+                is_active = excluded.is_active,
+                is_pinned = excluded.is_pinned,
+                interaction_state = CASE
+                    WHEN ?9 = 1 THEN excluded.interaction_state
+                    WHEN ?10 = 1
+                        AND open_tabs.profile_id = excluded.profile_id
+                        AND open_tabs.url = excluded.url
+                        AND open_tabs.url != ''
+                        THEN open_tabs.interaction_state
+                    ELSE NULL
+                END;
+            """
+        var seenIDs = Set<String>()
+        var keptIDs: [String] = []
+        keptIDs.reserveCapacity(tabs.count)
         var stmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+        if sqlite3_prepare_v2(db, upsertSQL, -1, &stmt, nil) == SQLITE_OK {
             for tab in tabs {
+                let idString = tab.id.uuidString
+                // Matches the legacy `INSERT` semantics where a duplicate ID in one batch kept the first row.
+                guard seenIDs.insert(idString).inserted else { continue }
+                keptIDs.append(idString)
                 sqlite3_reset(stmt)
                 sqlite3_clear_bindings(stmt)
-                Self.bindText(stmt, index: 1, value: tab.id.uuidString)
+                Self.bindText(stmt, index: 1, value: idString)
                 Self.bindText(stmt, index: 2, value: profileID)
                 Self.bindText(stmt, index: 3, value: tab.urlString)
                 Self.bindText(stmt, index: 4, value: tab.title)
                 sqlite3_bind_double(stmt, 5, tab.sortOrder)
                 sqlite3_bind_int(stmt, 6, tab.isActive ? 1 : 0)
+                sqlite3_bind_int(stmt, 7, tab.isPinned ? 1 : 0)
+                Self.bindOptionalBlob(stmt, index: 8, value: tab.interactionStateData)
+                sqlite3_bind_int(stmt, 9, tab.interactionStateData != nil ? 1 : 0)
+                sqlite3_bind_int(stmt, 10, tab.preserveExistingInteractionState ? 1 : 0)
                 _ = sqlite3_step(stmt)
             }
+        }
+        sqlite3_finalize(stmt)
+
+        // Delete only rows this profile no longer owns. IDs are bound as parameters in chunks that stay
+        // well under `SQLITE_MAX_VARIABLE_NUMBER`; a temp set would cost more for typical tab counts.
+        var delStmt: OpaquePointer?
+        if keptIDs.isEmpty {
+            if sqlite3_prepare_v2(db, "DELETE FROM open_tabs WHERE profile_id = ?1;", -1, &delStmt, nil) == SQLITE_OK {
+                Self.bindText(delStmt, index: 1, value: profileID)
+                _ = sqlite3_step(delStmt)
+            }
+            sqlite3_finalize(delStmt)
+        } else if keptIDs.count <= 900 {
+            let placeholders = (0..<keptIDs.count).map { "?\($0 + 2)" }.joined(separator: ", ")
+            let sql = "DELETE FROM open_tabs WHERE profile_id = ?1 AND id NOT IN (\(placeholders));"
+            if sqlite3_prepare_v2(db, sql, -1, &delStmt, nil) == SQLITE_OK {
+                Self.bindText(delStmt, index: 1, value: profileID)
+                for (offset, idString) in keptIDs.enumerated() {
+                    Self.bindText(delStmt, index: Int32(offset + 2), value: idString)
+                }
+                _ = sqlite3_step(delStmt)
+            }
+            sqlite3_finalize(delStmt)
+        } else {
+            // Pathological tab counts: diff against the profile's current IDs (no BLOB reads).
+            let keptSet = Set(keptIDs)
+            var staleIDs: [String] = []
+            var idStmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, "SELECT id FROM open_tabs WHERE profile_id = ?1;", -1, &idStmt, nil) == SQLITE_OK {
+                Self.bindText(idStmt, index: 1, value: profileID)
+                while sqlite3_step(idStmt) == SQLITE_ROW {
+                    let rowID = Self.columnText(idStmt, index: 0)
+                    if !keptSet.contains(rowID) {
+                        staleIDs.append(rowID)
+                    }
+                }
+            }
+            sqlite3_finalize(idStmt)
+            if !staleIDs.isEmpty,
+               sqlite3_prepare_v2(db, "DELETE FROM open_tabs WHERE id = ?1;", -1, &delStmt, nil) == SQLITE_OK {
+                for rowID in staleIDs {
+                    sqlite3_reset(delStmt)
+                    sqlite3_clear_bindings(delStmt)
+                    Self.bindText(delStmt, index: 1, value: rowID)
+                    _ = sqlite3_step(delStmt)
+                }
+            }
+            sqlite3_finalize(delStmt)
+        }
+        Self.exec(db, sql: "COMMIT;")
+        ensureWALSidecarProtectionLocked()
+    }
+
+    /// Scrubs serialized `WKWebView.interactionState` blobs for `profileID` so cleared browsing history or sessions
+    /// can never resurface via persisted tab navigation stacks.
+    public func clearOpenTabInteractionStates(profileID: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let db = ensureOpenLocked() else { return }
+        Self.exec(db, sql: "BEGIN IMMEDIATE TRANSACTION;")
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "UPDATE open_tabs SET interaction_state = NULL WHERE profile_id = ?1;", -1, &stmt, nil) == SQLITE_OK {
+            Self.bindText(stmt, index: 1, value: profileID)
+            _ = sqlite3_step(stmt)
         }
         sqlite3_finalize(stmt)
         Self.exec(db, sql: "COMMIT;")
@@ -2280,9 +2504,31 @@ public final class BrowserSQLiteStore: @unchecked Sendable {
         }
     }
 
+    private static func bindOptionalBlob(_ stmt: OpaquePointer?, index: Int32, value: Data?) {
+        if let value, !value.isEmpty {
+            value.withUnsafeBytes { rawBuf in
+                _ = sqlite3_bind_blob(
+                    stmt,
+                    index,
+                    rawBuf.baseAddress,
+                    Int32(value.count),
+                    SQLITE_TRANSIENT_DESTRUCTOR
+                )
+            }
+        } else {
+            sqlite3_bind_null(stmt, index)
+        }
+    }
+
     private static func columnText(_ stmt: OpaquePointer?, index: Int32) -> String {
         guard let cStr = sqlite3_column_text(stmt, index) else { return "" }
         return String(cString: cStr)
+    }
+
+    private static func columnOptionalBlob(_ stmt: OpaquePointer?, index: Int32) -> Data? {
+        let count = sqlite3_column_bytes(stmt, index)
+        guard count > 0, let raw = sqlite3_column_blob(stmt, index) else { return nil }
+        return Data(bytes: raw, count: Int(count))
     }
 
     @discardableResult

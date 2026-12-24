@@ -1355,6 +1355,62 @@ public enum StreamMetadataProber {
         return img.jpegData(compressionQuality: 0.78)
     }
 
+    static let localTSSegmentMaxBytes = 3 * 1024 * 1024
+    private static let maxLocalTSProbesPerPass = 8
+
+    private struct LocalTSProbeBudgetState {
+        struct Entry {
+            var count: Int = 0
+            var inFlight: Int = 0
+            var lastFinishedAt: ContinuousClock.Instant?
+        }
+        var entries: [String: Entry] = [:]
+    }
+
+    private static let localTSProbeBudget = OSAllocatedUnfairLock(initialState: LocalTSProbeBudgetState())
+
+    private static func localTSProbePageKey(baseURL: URL, headers: [String: String]) -> String {
+        if let referer = headers.first(where: { $0.key.lowercased() == "referer" })?.value,
+           !referer.isEmpty {
+            return referer
+        }
+        return baseURL.host()?.lowercased() ?? "default"
+    }
+
+    private static func acquireLocalTSProbePermit(for pageKey: String) -> Bool {
+        let now = ContinuousClock.now
+        let idleReset = Duration.seconds(3)
+        return localTSProbeBudget.withLock { state in
+            state.entries = state.entries.filter { key, entry in
+                if key == pageKey || entry.inFlight > 0 { return true }
+                guard let last = entry.lastFinishedAt else { return false }
+                return (now - last) < Duration.seconds(30)
+            }
+            var entry = state.entries[pageKey] ?? LocalTSProbeBudgetState.Entry()
+            if entry.inFlight == 0, let last = entry.lastFinishedAt, (now - last) >= idleReset {
+                entry.count = 0
+            }
+            guard entry.count < maxLocalTSProbesPerPass else {
+                state.entries[pageKey] = entry
+                return false
+            }
+            entry.count += 1
+            entry.inFlight += 1
+            state.entries[pageKey] = entry
+            return true
+        }
+    }
+
+    private static func releaseLocalTSProbePermit(for pageKey: String) {
+        let now = ContinuousClock.now
+        localTSProbeBudget.withLock { state in
+            guard var entry = state.entries[pageKey] else { return }
+            entry.inFlight = max(0, entry.inFlight - 1)
+            entry.lastFinishedAt = now
+            state.entries[pageKey] = entry
+        }
+    }
+
     private static func probeFirstHLSSegmentLocally(
         manifestText: String,
         baseURL: URL,
@@ -1387,7 +1443,30 @@ public enum StreamMetadataProber {
         let parsed = HLSStreamEngine.parseMediaPlaylist(manifestText: manifestText, baseURL: baseURL)
         guard !parsed.isFragmentedMP4,
               parsed.segments.first?.keyURL == nil,
-              let firstSeg = parsed.segments.first,
+              let firstSeg = parsed.segments.first else {
+            return AVAssetProbeSummary(
+                durationSeconds: nil,
+                width: nil,
+                height: nil,
+                hasAudio: true,
+                isStoryboardSpritesheet: false,
+                thumbnailJPEGData: nil
+            )
+        }
+        let pageKey = localTSProbePageKey(baseURL: baseURL, headers: headers)
+        guard acquireLocalTSProbePermit(for: pageKey) else {
+            return AVAssetProbeSummary(
+                durationSeconds: nil,
+                width: nil,
+                height: nil,
+                hasAudio: true,
+                isStoryboardSpritesheet: false,
+                thumbnailJPEGData: nil
+            )
+        }
+        defer { releaseLocalTSProbePermit(for: pageKey) }
+
+        guard !Task.isCancelled,
               let rawSeg = await fetchBinaryData(
                   url: firstSeg.url,
                   headers: reScopedHeaders(
@@ -1396,7 +1475,8 @@ public enum StreamMetadataProber {
                       headers: headers,
                       cookieHeaderBuilder: cookieHeaderBuilder
                   ),
-                  session: session
+                  session: session,
+                  maxBytes: localTSSegmentMaxBytes
               ) else {
             return AVAssetProbeSummary(
                 durationSeconds: nil,
@@ -1409,6 +1489,16 @@ public enum StreamMetadataProber {
         }
 
         let cleanTS = HLSStreamEngine.sanitizeMPEGTSPayload(rawSeg)
+        guard !Task.isCancelled else {
+            return AVAssetProbeSummary(
+                durationSeconds: nil,
+                width: nil,
+                height: nil,
+                hasAudio: true,
+                isStoryboardSpritesheet: false,
+                thumbnailJPEGData: nil
+            )
+        }
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("dys-probe-\(UUID().uuidString)", isDirectory: true)
         try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
@@ -1417,7 +1507,27 @@ public enum StreamMetadataProber {
         let mp4File = tempDir.appendingPathComponent("seg0.mp4")
 
         do {
+            guard !Task.isCancelled else {
+                return AVAssetProbeSummary(
+                    durationSeconds: nil,
+                    width: nil,
+                    height: nil,
+                    hasAudio: true,
+                    isStoryboardSpritesheet: false,
+                    thumbnailJPEGData: nil
+                )
+            }
             try cleanTS.write(to: tsFile)
+            guard !Task.isCancelled else {
+                return AVAssetProbeSummary(
+                    durationSeconds: nil,
+                    width: nil,
+                    height: nil,
+                    hasAudio: true,
+                    isStoryboardSpritesheet: false,
+                    thumbnailJPEGData: nil
+                )
+            }
             try await NativeMP4Remuxer.remuxMPEGTS(from: tsFile, to: mp4File)
             let localProbe = await probeAVAsset(url: mp4File, headers: [:], fallbackPosterURL: nil, session: session)
             return AVAssetProbeSummary(
@@ -1615,7 +1725,7 @@ public enum StreamMetadataProber {
         }
     }
 
-    static func fetchBinaryData(url: URL, headers: [String: String], session: URLSession, maxBytes: Int = 8 * 1024 * 1024) async -> Data? {
+    static func fetchBinaryData(url: URL, headers: [String: String], session: URLSession, maxBytes: Int = localTSSegmentMaxBytes) async -> Data? {
         var req = URLRequest(url: url)
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
         req.timeoutInterval = 10

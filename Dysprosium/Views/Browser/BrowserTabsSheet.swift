@@ -117,8 +117,10 @@ struct BrowserTabsSheet: View {
                                 reopenClosedBanner(forProfileID: selectedProfile.id)
                             }
 
+                            let tabs = visibleTabs
+                            let unpinnedCount = tabs.reduce(0) { $0 + ($1.isPinned ? 0 : 1) }
                             LazyVGrid(columns: gridColumns, spacing: 12) {
-                                ForEach(visibleTabs) { tab in
+                                ForEach(tabs) { tab in
                                     TabPreviewCardView(
                                         tab: tab,
                                         profileAccent: activeScopeTokens.accent,
@@ -126,7 +128,7 @@ struct BrowserTabsSheet: View {
                                         isActive: tab.id == browserStore.activeTabID,
                                         isFourColumn: isFourColumn,
                                         pdfAppearanceMode: browserStore.pdfAppearanceMode,
-                                        canCloseOthers: visibleTabs.count > 1,
+                                        canCloseOthers: unpinnedCount > (tab.isPinned ? 0 : 1),
                                         onSelect: {
                                             browserStore.switchToTab(id: tab.id)
                                             dismiss()
@@ -135,6 +137,17 @@ struct BrowserTabsSheet: View {
                                             withAnimation(.spring(duration: 0.26, bounce: 0.06)) {
                                                 browserStore.duplicateTab(id: tab.id)
                                             }
+                                        },
+                                        onTogglePin: {
+                                            withAnimation(.spring(duration: 0.26, bounce: 0.06)) {
+                                                browserStore.setTabPinned(id: tab.id, pinned: !tab.isPinned)
+                                            }
+                                        },
+                                        onSleep: {
+                                            browserStore.hibernateTab(id: tab.id)
+                                        },
+                                        onWake: {
+                                            browserStore.wakeTab(id: tab.id, activate: false)
                                         },
                                         onCloseOthers: {
                                             withAnimation(.spring(duration: 0.26, bounce: 0.06)) {
@@ -692,8 +705,19 @@ private struct TabPreviewCardView: View {
     let canCloseOthers: Bool
     let onSelect: () -> Void
     let onDuplicate: () -> Void
+    let onTogglePin: () -> Void
+    let onSleep: () -> Void
+    let onWake: () -> Void
     let onCloseOthers: () -> Void
     let onClose: () -> Void
+
+    private var isSleeping: Bool {
+        !isActive && tab.lifecycleState.isSleeping
+    }
+
+    private var canSleep: Bool {
+        !isActive && tab.canBePutToSleep
+    }
 
     private var activeTint: Color {
         tab.isPrivate ? tokens.privateAccent : profileAccent
@@ -763,6 +787,14 @@ private struct TabPreviewCardView: View {
                     )
                 }
 
+                if tab.isPinned {
+                    Image(systemName: "pin.fill")
+                        .symbolRenderingMode(.monochrome)
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(activeTint)
+                        .rotationEffect(.degrees(35))
+                }
+
                 Text(tab.displayTabTitle)
                     .font(.system(size: isFourColumn ? 11.5 : 12, weight: .semibold))
                     .foregroundStyle(.primary)
@@ -791,21 +823,19 @@ private struct TabPreviewCardView: View {
                 viewportCanvasColor
                     .aspectRatio(viewportRatio, contentMode: .fit)
                     .overlay {
-                        GeometryReader { geo in
-                            if isStartPage {
-                                startPageMiniature
-                                    .frame(width: geo.size.width, height: geo.size.height)
-                            } else if let snapshot = tab.previewSnapshot {
-                                Image(uiImage: snapshot)
-                                    .resizable()
-                                    .interpolation(.high)
-                                    .scaledToFill()
-                                    .frame(width: geo.size.width, height: geo.size.height, alignment: .top)
-                                    .clipped()
-                            } else {
-                                unhydratedPagePlaceholder
-                                    .frame(width: geo.size.width, height: geo.size.height)
-                            }
+                        if isStartPage {
+                            startPageMiniature
+                        } else if let snapshot = tab.previewSnapshot {
+                            Color.clear
+                                .overlay(alignment: .top) {
+                                    Image(uiImage: snapshot)
+                                        .resizable()
+                                        .interpolation(.high)
+                                        .scaledToFill()
+                                }
+                                .clipped()
+                        } else {
+                            unhydratedPagePlaceholder
                         }
                     }
                     .overlay(alignment: .bottomLeading) {
@@ -822,14 +852,19 @@ private struct TabPreviewCardView: View {
             .padding(.bottom, 4)
         }
         .background {
-            RoundedRectangle(cornerRadius: 15, style: .continuous)
-                .fill(Color(.secondarySystemGroupedBackground))
-                .shadow(
-                    color: .black.opacity(isActive ? 0.10 : 0.04),
-                    radius: isActive ? 7 : 2.5,
-                    x: 0,
-                    y: 2
-                )
+            if isActive {
+                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                    .fill(Color(.secondarySystemGroupedBackground))
+                    .shadow(
+                        color: .black.opacity(0.10),
+                        radius: 7,
+                        x: 0,
+                        y: 2
+                    )
+            } else {
+                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                    .fill(Color(.secondarySystemGroupedBackground))
+            }
         }
         .overlay {
             RoundedRectangle(cornerRadius: 15, style: .continuous)
@@ -840,6 +875,25 @@ private struct TabPreviewCardView: View {
         }
         .accessibilityElement(children: .contain)
         .contextMenu {
+            Button(action: onTogglePin) {
+                Label(
+                    tab.isPinned ? L("Unpin Tab") : L("Pin Tab"),
+                    systemImage: tab.isPinned ? "pin.slash" : "pin"
+                )
+            }
+
+            if canSleep {
+                Button(action: onSleep) {
+                    Label(L("Put Tab to Sleep"), systemImage: "moon.zzz")
+                }
+            } else if isSleeping {
+                Button(action: onWake) {
+                    Label(L("Wake Tab"), systemImage: "sun.max")
+                }
+            }
+
+            Divider()
+
             Button(action: onDuplicate) {
                 Label(L("Duplicate Tab"), systemImage: "plus.square.on.square")
             }
@@ -927,6 +981,20 @@ private struct TabPreviewCardView: View {
             }
 
             Spacer(minLength: 0)
+
+            if isSleeping {
+                HStack(spacing: 3) {
+                    Image(systemName: "moon.zzz.fill")
+                        .symbolRenderingMode(.monochrome)
+                        .font(.system(size: 8.5, weight: .semibold))
+                    Text(L("Sleeping"))
+                        .font(.system(size: 9, weight: .semibold))
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2.5)
+                .background(Color(.systemBackground).opacity(0.84), in: Capsule())
+            }
 
             if !tab.mediaGroups.isEmpty {
                 HStack(spacing: 3) {

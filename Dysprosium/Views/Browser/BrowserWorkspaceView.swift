@@ -38,6 +38,7 @@ struct CleanroomBrowserWorkspaceView: View {
     @State private var isShowingTabsSheet: Bool = false
     @State private var isShowingClearDataSheet: Bool = false
     @State private var isShowingBookmarksHistorySheet: Bool = false
+    @State private var isShowingPasswordsSheet: Bool = false
     @State private var isShowingProfilesSheet: Bool = false
     @State private var isShowingNewProfileSheet: Bool = false
     @State private var favoriteEditorTarget: FavoriteEditorTarget? = nil
@@ -90,6 +91,9 @@ struct CleanroomBrowserWorkspaceView: View {
             && session.lastLoadError == nil
             && !showClipboardBanner
             && session.lastBlockedPopupURL == nil
+            && session.activeElementPickerMode == nil
+            && session.pendingPasswordSaveOffer == nil
+            && !(session.isPasswordFieldFocused && !session.matchingSavedPasswords.isEmpty)
             && activeToastBanner == nil
 
         platformBrowserViewport(
@@ -97,6 +101,11 @@ struct CleanroomBrowserWorkspaceView: View {
             showClipboardBanner: showClipboardBanner,
             allowScrollCollapse: allowScrollCollapse
         )
+        .onKeyPress(.escape) {
+            guard session.activeElementPickerMode != nil else { return .ignored }
+            session.cancelElementPicker()
+            return .handled
+        }
         .background {
             keyboardShortcutsLayer
         }
@@ -302,7 +311,6 @@ struct CleanroomBrowserWorkspaceView: View {
             omniboxSuggestions = []
             addressInput = session.omniboxDisplayText
             syncDialogInputsForActiveSession()
-            wireAllSessionCallbacks()
         }
         .onChange(of: browserStore.tabs.map(\.id)) { _, _ in
             wireAllSessionCallbacks()
@@ -390,6 +398,13 @@ struct CleanroomBrowserWorkspaceView: View {
         }
         .sheet(isPresented: $isShowingClearDataSheet) {
             ClearBrowsingDataSheet(browserStore: browserStore, targetProfileID: browserStore.activeProfileID)
+        }
+        .sheet(isPresented: $isShowingPasswordsSheet) {
+            PasswordVaultSheet(browserStore: browserStore) { targetURL in
+                dismissOmniboxFocus()
+                addressInput = targetURL.absoluteString
+                session.load(urlString: targetURL.absoluteString)
+            }
         }
         .sheet(isPresented: $isShowingBookmarksHistorySheet) {
             NavigationStack {
@@ -595,15 +610,21 @@ struct CleanroomBrowserWorkspaceView: View {
                     onExpandFromPill: {
                         chromeCollapse.setExternalProgress(0, animated: true)
                     },
-                    omniboxExpandedContent: {
-                        omniboxExpandedInnerContent
-                    },
-                    backButtonContent: {
-                        horizontalBackButton
-                    },
-                    trailingCapsuleContent: {
-                        compactHorizontalTrailingCapsule
-                    }
+                    omniboxExpandedContent: omniboxExpandedInnerContent,
+                    backButtonContent: BrowserHorizontalBackButton(session: session).equatable(),
+                    trailingCapsuleContent: BrowserCompactTrailingCapsule(
+                        session: session,
+                        browserStore: browserStore,
+                        activeScopeTabCount: activeScopeTabCount,
+                        tabsToolbarSymbol: tabsToolbarSymbol,
+                        capsuleWidth: Self.horizontalTrailingCapsuleWidth,
+                        onToggleRadar: { isShowingRadarPopover.toggle() },
+                        onOpenTabs: {
+                            session.capturePreviewSnapshot()
+                            isShowingTabsSheet = true
+                        },
+                        overflowActions: overflowMenuActions
+                    ).equatable()
                 )
 
                 // Transient banners & omnibox autocomplete anchored cleanly below the expanded top bar height.
@@ -619,8 +640,24 @@ struct CleanroomBrowserWorkspaceView: View {
                             .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
                     }
 
+                    if let pickerMode = session.activeElementPickerMode {
+                        elementPickerControlBar(mode: pickerMode, state: session.elementPickerState)
+                            .frame(maxWidth: chromeMaxWidth ?? .infinity)
+                            .transition(.opacity.combined(with: .move(edge: .top)))
+                    }
+
                     if let blockedURL = session.lastBlockedPopupURL {
                         popupBlockedBanner(for: blockedURL)
+                            .frame(maxWidth: chromeMaxWidth ?? .infinity)
+                            .transition(.opacity.combined(with: .move(edge: .top)))
+                    }
+
+                    if let offer = session.pendingPasswordSaveOffer {
+                        passwordSaveBanner(for: offer)
+                            .frame(maxWidth: chromeMaxWidth ?? .infinity)
+                            .transition(.opacity.combined(with: .move(edge: .top)))
+                    } else if session.isPasswordFieldFocused, !session.matchingSavedPasswords.isEmpty {
+                        passwordAutofillBanner
                             .frame(maxWidth: chromeMaxWidth ?? .infinity)
                             .transition(.opacity.combined(with: .move(edge: .top)))
                     }
@@ -636,7 +673,10 @@ struct CleanroomBrowserWorkspaceView: View {
                 .padding(.trailing, topChromeLayout.trailing)
                 .frame(maxWidth: .infinity, alignment: .top)
                 .animation(.snappy(duration: 0.2), value: omniboxSuggestions.count)
+                .animation(.snappy(duration: 0.2), value: session.activeElementPickerMode != nil)
                 .animation(.snappy(duration: 0.2), value: session.lastBlockedPopupURL != nil)
+                .animation(.snappy(duration: 0.2), value: session.pendingPasswordSaveOffer?.id)
+                .animation(.snappy(duration: 0.2), value: session.isPasswordFieldFocused && !session.matchingSavedPasswords.isEmpty)
                 .animation(.snappy(duration: 0.2), value: activeToastBanner?.id)
             }
             .onAppear {
@@ -682,7 +722,14 @@ struct CleanroomBrowserWorkspaceView: View {
     @ViewBuilder
     private func macDesktopWorkspaceContent(showClipboardBanner: Bool) -> some View {
         VStack(spacing: 0) {
-            macDesktopNavigationBar
+            MacDesktopNavigationBar(
+                session: session,
+                isAddressEditing: isAddressEditing,
+                onToggleRadar: { isShowingRadarPopover.toggle() },
+                onShowToast: { showTransientToast($0) },
+                omniboxContent: omniboxExpandedInnerContent,
+                overflowMenuContent: browserOverflowMenuSections
+            )
 
             Rectangle()
                 .fill(Color(.separator).opacity(0.45))
@@ -808,8 +855,24 @@ struct CleanroomBrowserWorkspaceView: View {
                                 .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
                         }
 
+                        if let pickerMode = session.activeElementPickerMode {
+                            elementPickerControlBar(mode: pickerMode, state: session.elementPickerState)
+                                .frame(maxWidth: 620)
+                                .transition(.opacity.combined(with: .move(edge: .top)))
+                        }
+
                         if let blockedURL = session.lastBlockedPopupURL {
                             popupBlockedBanner(for: blockedURL)
+                                .frame(maxWidth: 560)
+                                .transition(.opacity.combined(with: .move(edge: .top)))
+                        }
+
+                        if let offer = session.pendingPasswordSaveOffer {
+                            passwordSaveBanner(for: offer)
+                                .frame(maxWidth: 560)
+                                .transition(.opacity.combined(with: .move(edge: .top)))
+                        } else if session.isPasswordFieldFocused, !session.matchingSavedPasswords.isEmpty {
+                            passwordAutofillBanner
                                 .frame(maxWidth: 560)
                                 .transition(.opacity.combined(with: .move(edge: .top)))
                         }
@@ -824,7 +887,10 @@ struct CleanroomBrowserWorkspaceView: View {
                     .padding(.horizontal, 16)
                     .frame(maxWidth: .infinity, alignment: .top)
                     .animation(.snappy(duration: 0.2), value: omniboxSuggestions.count)
+                    .animation(.snappy(duration: 0.2), value: session.activeElementPickerMode != nil)
                     .animation(.snappy(duration: 0.2), value: session.lastBlockedPopupURL != nil)
+                    .animation(.snappy(duration: 0.2), value: session.pendingPasswordSaveOffer?.id)
+                    .animation(.snappy(duration: 0.2), value: session.isPasswordFieldFocused && !session.matchingSavedPasswords.isEmpty)
                     .animation(.snappy(duration: 0.2), value: activeToastBanner?.id)
                 }
             }
@@ -835,778 +901,58 @@ struct CleanroomBrowserWorkspaceView: View {
             }
         }
     }
-
-    private var macDesktopNavigationBar: some View {
-        HStack(spacing: 10) {
-            // Left: Back & Forward with history menus on press-and-hold.
-            HStack(spacing: 4) {
-                Menu {
-                    ForEach(session.backHistoryItems) { item in
-                        Button {
-                            session.navigateBackForward(offset: item.id)
-                        } label: {
-                            Label(
-                                item.title.isEmpty ? (item.url.host() ?? item.url.absoluteString) : item.title,
-                                systemImage: "clock"
-                            )
-                        }
-                    }
-                } label: {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(session.canGoBack ? Color.primary : Color.secondary.opacity(0.35))
-                        .frame(width: 28, height: 28)
-                        .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                } primaryAction: {
-                    if session.canGoBack { session.navigateBack() }
-                }
-                .buttonStyle(.plain)
-                .disabled(!session.canGoBack)
-                .accessibilityLabel(L("Back"))
-
-                Menu {
-                    ForEach(session.forwardHistoryItems) { item in
-                        Button {
-                            session.navigateBackForward(offset: item.id)
-                        } label: {
-                            Label(
-                                item.title.isEmpty ? (item.url.host() ?? item.url.absoluteString) : item.title,
-                                systemImage: "clock"
-                            )
-                        }
-                    }
-                } label: {
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(session.canGoForward ? Color.primary : Color.secondary.opacity(0.35))
-                        .frame(width: 28, height: 28)
-                        .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                } primaryAction: {
-                    if session.canGoForward { session.navigateForward() }
-                }
-                .buttonStyle(.plain)
-                .disabled(!session.canGoForward)
-                .accessibilityLabel(L("Forward"))
-            }
-
-            // Center: Crisp desktop omnibox with inline shield, URL field, reload/stop, and loading bar.
-            ZStack(alignment: .bottom) {
-                omniboxExpandedInnerContent
-                    .frame(height: 32)
-                    .background(
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .fill(Color(.secondarySystemBackground))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .strokeBorder(
-                                isAddressEditing
-                                    ? (session.isPrivate ? tokens.privateAccent : tokens.accent).opacity(0.65)
-                                    : Color(.separator).opacity(0.4),
-                                lineWidth: isAddressEditing ? 1.5 : 0.5
-                            )
-                    )
-
-                if session.isLoading {
-                    GeometryReader { barGeo in
-                        Capsule()
-                            .fill(session.isPrivate ? tokens.privateAccent : tokens.accent)
-                            .frame(
-                                width: max(24, barGeo.size.width * min(1, max(0.08, session.estimatedProgress))),
-                                height: 2
-                            )
-                            .animation(.easeOut(duration: 0.16), value: session.estimatedProgress)
-                    }
-                    .frame(height: 2)
-                    .padding(.horizontal, 10)
-                    .allowsHitTesting(false)
-                }
-            }
-            .frame(maxWidth: 780)
-            .frame(maxWidth: .infinity)
-
-            // Right: Media Radar + Overflow Menu.
-            HStack(spacing: 6) {
-                Button {
-                    isShowingRadarPopover.toggle()
-                } label: {
-                    ZStack(alignment: .topTrailing) {
-                        Image(systemName: "dot.radiowaves.left.and.right")
-                            .symbolRenderingMode(.monochrome)
-                            .font(.system(size: 13.5, weight: .medium))
-                            .foregroundStyle(session.discoveredMediaBadgeCount > 0 ? tokens.accent : Color.secondary)
-                            .symbolEffect(.variableColor.iterative, isActive: session.isProbingMedia || session.activeProbeCount > 0)
-                            .frame(width: 30, height: 28)
-
-                        let radarCount = session.discoveredMediaBadgeCount
-                        if radarCount > 0 {
-                            Text(radarCount > 99 ? "99+" : "\(radarCount)")
-                                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
-                                .foregroundStyle(tokens.onAccent)
-                                .padding(.horizontal, 3.5)
-                                .padding(.vertical, 0.5)
-                                .background(tokens.accent, in: Capsule())
-                                .offset(x: 4, y: -2)
-                        }
-                    }
-                    .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(
-                    session.discoveredMediaBadgeCount == 0
-                        ? L("Media Radar")
-                        : L("Media Radar (\(session.discoveredMediaBadgeCount))")
-                )
-                .help(L("Media Radar"))
-
-                Menu {
-                    browserOverflowMenuSections
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 28, height: 28)
-                        .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(L("More"))
-                .help(L("More"))
-            }
-        }
-        .padding(.horizontal, 12)
-        .frame(height: 44)
-        .background(Color(.systemBackground))
-    }
     #endif
 
-    // MARK: - Compact 36 pt Horizontal Trailing Capsule (`[((•)) · [1] · ⋯]`)
+    // MARK: - Isolated Chrome Subview Builders
 
-    private var compactHorizontalTrailingCapsule: some View {
-        HStack(spacing: 0) {
-            Button {
-                isShowingRadarPopover.toggle()
-            } label: {
-                ZStack(alignment: .topTrailing) {
-                    Image(systemName: "dot.radiowaves.left.and.right")
-                        .symbolRenderingMode(.monochrome)
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(tokens.glassIconPrimary)
-                        .symbolEffect(.variableColor.iterative, isActive: session.isProbingMedia || session.activeProbeCount > 0)
-                        .frame(width: 28, height: 28)
-
-                    let radarCount = session.discoveredMediaBadgeCount
-                    if radarCount > 0 {
-                        Text(radarCount > 99 ? "99+" : "\(radarCount)")
-                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
-                            .foregroundStyle(tokens.onAccent)
-                            .padding(.horizontal, 3.5)
-                            .padding(.vertical, 1)
-                            .background(tokens.accent, in: Capsule())
-                            .offset(x: 2, y: 2)
-                    }
-                }
-                .frame(width: 36, height: 36)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(
-                session.discoveredMediaBadgeCount == 0
-                    ? L("Media Radar")
-                    : L("Media Radar (\(session.discoveredMediaBadgeCount))")
-            )
-            .accessibilityIdentifier("browser-radar-button")
-
-            Button {
-                session.capturePreviewSnapshot()
-                isShowingTabsSheet = true
-            } label: {
-                Image(systemName: tabsToolbarSymbol)
-                    .symbolRenderingMode(.monochrome)
-                    .font(.system(size: 13.5, weight: .medium))
-                    .foregroundStyle(
-                        session.isPrivate
-                            ? tokens.privateAccent
-                            : (browserStore.isMultiProfileEnabled ? tokens.accent : tokens.glassIconPrimary)
-                    )
-                    .frame(width: 36, height: 36)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(
-                session.isPrivate
-                    ? L("Private Tabs (\(activeScopeTabCount))")
-                    : L("Tabs (\(activeScopeTabCount))")
-            )
-            .accessibilityIdentifier("browser-tabs-button")
-
-            Menu {
-                browserOverflowMenuSections
-            } label: {
-                Image(systemName: "ellipsis")
-                    .symbolRenderingMode(.monochrome)
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(tokens.glassIconPrimary)
-                    .frame(width: 36, height: 36)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(L("More"))
-            .accessibilityIdentifier("browser-more-button")
-        }
-        .padding(.horizontal, 4)
-        .frame(width: Self.horizontalTrailingCapsuleWidth, height: 36)
-        .glassEffect(.regular.interactive(), in: Capsule())
+    private var overflowMenuActions: BrowserOverflowMenuActions {
+        BrowserOverflowMenuActions(
+            onOpenDownloadsTab: onOpenDownloadsTab,
+            onSaveActivePDFToVault: { saveActivePDFToVault() },
+            onSharePayload: { activeSharePayload = $0 },
+            onExportCurrentPageAsPDF: { exportCurrentPageAsPDF() },
+            onShowToast: { showTransientToast($0) },
+            onEditFavorite: { favoriteEditorTarget = $0 },
+            onOpenNewProfile: { isShowingNewProfileSheet = true },
+            onOpenProfiles: { isShowingProfilesSheet = true },
+            onOpenBookmarksHistory: { isShowingBookmarksHistorySheet = true },
+            onOpenPasswords: { isShowingPasswordsSheet = true },
+            onOpenClearData: { isShowingClearDataSheet = true }
+        )
     }
 
-    private var horizontalBackButton: some View {
-        Menu {
-            ForEach(session.backHistoryItems) { item in
-                Button {
-                    session.navigateBackForward(offset: item.id)
-                } label: {
-                    Label(
-                        item.title.isEmpty ? (item.url.host() ?? item.url.absoluteString) : item.title,
-                        systemImage: "clock"
-                    )
-                }
-            }
-        } label: {
-            Image(systemName: "chevron.left")
-                .symbolRenderingMode(.monochrome)
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(tokens.glassIconPrimary)
-                .frame(width: 36, height: 36)
-                .glassEffect(.regular.interactive(), in: Circle())
-                .contentShape(Circle())
-        } primaryAction: {
-            session.navigateBack()
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(L("Back"))
-        .accessibilityIdentifier("browser-back-button")
-    }
-
-    @ViewBuilder
     private var browserOverflowMenuSections: some View {
-        Section {
-            if session.activePDF == nil && session.backHistoryItems.count > 1 {
-                Menu {
-                    Button {
-                        session.navigateBack()
-                    } label: {
-                        Label(L("Go Back"), systemImage: "chevron.left")
-                    }
-                    Divider()
-                    ForEach(session.backHistoryItems) { item in
-                        Button {
-                            session.navigateBackForward(offset: item.id)
-                        } label: {
-                            Label(
-                                item.title.isEmpty ? (item.url.host() ?? item.url.absoluteString) : item.title,
-                                systemImage: "clock"
-                            )
-                        }
-                    }
-                } label: {
-                    Label(L("Back"), systemImage: "chevron.left")
-                }
-            } else {
-                Button {
-                    session.navigateBack()
-                } label: {
-                    Label(L("Back"), systemImage: "chevron.left")
-                }
-                .disabled(!session.canGoBack)
-            }
-
-            if session.activePDF == nil && session.forwardHistoryItems.count > 1 {
-                Menu {
-                    Button {
-                        session.navigateForward()
-                    } label: {
-                        Label(L("Go Forward"), systemImage: "chevron.right")
-                    }
-                    Divider()
-                    ForEach(session.forwardHistoryItems) { item in
-                        Button {
-                            session.navigateBackForward(offset: item.id)
-                        } label: {
-                            Label(
-                                item.title.isEmpty ? (item.url.host() ?? item.url.absoluteString) : item.title,
-                                systemImage: "clock"
-                            )
-                        }
-                    }
-                } label: {
-                    Label(L("Forward"), systemImage: "chevron.right")
-                }
-            } else {
-                Button {
-                    session.navigateForward()
-                } label: {
-                    Label(L("Forward"), systemImage: "chevron.right")
-                }
-                .disabled(!session.canGoForward)
-            }
-
-            if !session.currentURLString.isEmpty {
-                Button {
-                    session.reloadCurrentContent()
-                } label: {
-                    Label(
-                        session.activePDF != nil ? L("Reload PDF") : L("Reload Webpage"),
-                        systemImage: "arrow.clockwise"
-                    )
-                }
-            }
-        }
-
-        if !session.currentURLString.isEmpty {
-            Section {
-                Button {
-                    if let activePDF = session.activePDF {
-                        withAnimation(.snappy(duration: 0.2)) {
-                            activePDF.isSearchVisible = true
-                        }
-                    } else {
-                        session.presentFindInPage()
-                    }
-                } label: {
-                    Label(
-                        session.activePDF != nil ? L("Find in PDF") : L("Find on Page"),
-                        systemImage: "doc.text.magnifyingglass"
-                    )
-                }
-
-                if let activePDF = session.activePDF {
-                    Button {
-                        if activePDF.isSavedInVault {
-                            onOpenDownloadsTab()
-                        } else {
-                            saveActivePDFToVault()
-                        }
-                    } label: {
-                        Label(
-                            activePDF.isSavedInVault
-                                ? L("View Saved PDF in Downloads")
-                                : L("Save PDF to Downloads (\(activePDF.formattedFileSize))"),
-                            systemImage: activePDF.isSavedInVault ? "checkmark.circle.fill" : "arrow.down.to.line"
-                        )
-                    }
-
-                    Button {
-                        activeSharePayload = BrowserSharePayload(items: [activePDF.localFileURL])
-                    } label: {
-                        Label(L("Share Original PDF…"), systemImage: "square.and.arrow.up")
-                    }
-                } else {
-                    if let shareURL = session.currentURL {
-                        Button {
-                            activeSharePayload = BrowserSharePayload(items: [shareURL])
-                        } label: {
-                            Label(L("Share Page…"), systemImage: "square.and.arrow.up")
-                        }
-                    }
-
-                    Button {
-                        exportCurrentPageAsPDF()
-                    } label: {
-                        Label(L("Save as PDF…"), systemImage: "doc.richtext")
-                    }
-                }
-
-                if session.currentURL?.isFileURL != true {
-                    Button {
-                        UIPasteboard.general.string = session.currentURLString
-                        showTransientToast(
-                            BrowserToastBanner(
-                                icon: "doc.on.doc",
-                                title: L("Copied Link"),
-                                tint: tokens.accent,
-                                actionTitle: nil,
-                                action: nil
-                            )
-                        )
-                    } label: {
-                        Label(L("Copy Link"), systemImage: "doc.on.doc")
-                    }
-                }
-
-                if let existing = browserStore.existingBookmark(for: session.currentURLString) {
-                    Button {
-                        favoriteEditorTarget = .edit(existing)
-                    } label: {
-                        Label(L("Edit Favorite…"), systemImage: "star.fill")
-                    }
-
-                    Button(role: .destructive) {
-                        browserStore.removeBookmark(id: existing.id)
-                    } label: {
-                        Label(L("Remove Favorite"), systemImage: "star.slash")
-                    }
-                } else {
-                    Button {
-                        let title = session.pageTitle.isEmpty ? session.displayHost : session.pageTitle
-                        favoriteEditorTarget = .prefilled(
-                            title: title,
-                            urlString: session.currentURLString,
-                            defaultFolderID: nil
-                        )
-                    } label: {
-                        Label(L("Add to Favorites…"), systemImage: "star")
-                    }
-                }
-            }
-        }
-
-        Section {
-            if browserStore.isMultiProfileEnabled {
-                Menu {
-                    ProfileSwitcherMenuContent(
-                        browserStore: browserStore,
-                        selectedProfileID: session.isPrivate ? "" : browserStore.activeProfileID,
-                        onNewProfile: { isShowingNewProfileSheet = true },
-                        onManageProfiles: { isShowingProfilesSheet = true }
-                    )
-                } label: {
-                    Label(L("Profile: \(browserStore.activeProfile.localizedDisplayName)"), systemImage: browserStore.activeProfile.symbolName)
-                }
-            } else {
-                Button {
-                    isShowingNewProfileSheet = true
-                } label: {
-                    Label(L("New Profile…"), systemImage: "person.crop.circle.badge.plus")
-                }
-            }
-
-            Button {
-                isShowingBookmarksHistorySheet = true
-            } label: {
-                Label(L("Bookmarks & History"), systemImage: "book")
-            }
-
-            Button {
-                browserStore.openNewTab(isPrivate: false, activate: true)
-            } label: {
-                Label(L("New Tab"), systemImage: "plus.square")
-            }
-
-            Button {
-                browserStore.openNewTab(isPrivate: true, activate: true)
-            } label: {
-                Label(L("New Private Tab"), systemImage: "hand.raised")
-            }
-
-            Button(role: .destructive) {
-                isShowingClearDataSheet = true
-            } label: {
-                Label(L("Clear Browsing Data…"), systemImage: "trash.slash")
-            }
-        }
+        BrowserOverflowMenuSections(
+            session: session,
+            browserStore: browserStore,
+            actions: overflowMenuActions
+        )
     }
-
-    // MARK: - Z = 1 Persistent Omnibox Inner Content
 
     private var omniboxExpandedInnerContent: some View {
-        let showProfileChip = browserStore.isMultiProfileEnabled && !session.isPrivate && !isAddressEditing
-        return HStack(spacing: 4) {
-            omniboxShieldControl
-
-            OmniboxAddressField(
-                tabID: session.id,
-                placeholder: session.isPrivate ? L("Private search or URL…") : L("Search or enter website"),
-                focusTrigger: omniboxFocusTrigger,
-                dismissTrigger: omniboxDismissTrigger,
-                text: $addressInput,
-                isEditing: $isAddressEditing,
-                onSubmit: { submitted in
-                    handleOmniboxSubmit(submitted)
-                }
-            )
-            .frame(maxWidth: .infinity)
-            .frame(height: 22)
-
-            if showProfileChip {
-                omniboxProfileSwitcherChip
-            }
-
-            if !isAddressEditing && hasActivePageOrLoad {
-                Button {
-                    if session.isLoading {
-                        session.stopCurrentLoad()
-                    } else {
-                        session.reloadCurrentContent()
-                    }
-                } label: {
-                    Image(systemName: session.isLoading ? "xmark" : "arrow.clockwise")
-                        .symbolRenderingMode(.monochrome)
-                        .font(.system(size: 12.5, weight: session.isLoading ? .bold : .semibold))
-                        .foregroundStyle(tokens.glassIconSecondary)
-                        .frame(width: 36, height: 36)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(session.isLoading ? L("Stop Loading") : L("Refresh"))
-                .accessibilityIdentifier("browser-reload-button")
-            }
-        }
-        .padding(.leading, 3)
-        .padding(.trailing, (!isAddressEditing && (hasActivePageOrLoad || showProfileChip)) ? 3 : 10)
-    }
-
-    private var omniboxProfileSwitcherChip: some View {
-        let activeProfile = browserStore.activeProfile
-        return Menu {
-            ProfileSwitcherMenuContent(
-                browserStore: browserStore,
-                onNewProfile: { isShowingNewProfileSheet = true },
-                onManageProfiles: { isShowingProfilesSheet = true }
-            )
-        } label: {
-            Image(systemName: activeProfile.symbolName)
-                .symbolRenderingMode(.monochrome)
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(tokens.accent)
-                .frame(width: 26, height: 26)
-                .background(tokens.accentSubtleFill, in: Circle())
-                .frame(width: 36, height: 36)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(L("Profile: \(activeProfile.localizedDisplayName)"))
-        .accessibilityHint(L("Switch profile"))
-        .accessibilityIdentifier("browser-profile-chip")
-    }
-
-    @ViewBuilder
-    private var omniboxShieldControl: some View {
-        if let activePDF = session.activePDF {
-            Menu {
-                Section("\(activePDF.suggestedFilename) · \(activePDF.formattedFileSize)") {
-                    Label(
-                        activePDF.isLocalFileSource ? L("Local PDF Document") : L("Online PDF · \(session.displayHost)"),
-                        systemImage: activePDF.isLocalFileSource ? "doc.richtext" : (session.isSecureConnection ? "lock.fill" : "globe")
-                    )
-                }
-
-                Section(L("Reading Appearance")) {
-                    Picker(L("PDF Appearance"), selection: $browserStore.pdfAppearanceMode) {
-                        ForEach(PDFAppearanceMode.allCases) { mode in
-                            Label(mode.title, systemImage: mode.systemImage).tag(mode)
-                        }
-                    }
-                }
-
-                if activePDF.pageCount > 1 {
-                    Section(L("Page Layout")) {
-                        Picker(L("PDF Layout"), selection: $browserStore.pdfDisplayLayoutMode) {
-                            ForEach(PDFDisplayLayoutMode.allCases) { mode in
-                                Label(mode.title, systemImage: mode.systemImage).tag(mode)
-                            }
-                        }
-                    }
-                }
-
-                Section(L("PDF Zoom")) {
-                    ControlGroup {
-                        Button {
-                            activePDF.dispatch(.zoomOut)
-                        } label: {
-                            Label(L("Zoom Out −"), systemImage: "minus.magnifyingglass")
-                        }
-                        Button {
-                            activePDF.dispatch(.resetZoom)
-                        } label: {
-                            Label(L("Fit Width"), systemImage: "arrow.uturn.backward")
-                        }
-                        Button {
-                            activePDF.dispatch(.zoomIn)
-                        } label: {
-                            Label(L("Zoom In +"), systemImage: "plus.magnifyingglass")
-                        }
-                    }
-                }
-
-                Section {
-                    Button {
-                        if activePDF.isSavedInVault {
-                            onOpenDownloadsTab()
-                        } else {
-                            saveActivePDFToVault()
-                        }
-                    } label: {
-                        Label(
-                            activePDF.isSavedInVault ? L("View in Downloads") : L("Save PDF to Downloads"),
-                            systemImage: activePDF.isSavedInVault ? "checkmark.circle.fill" : "arrow.down.to.line"
-                        )
-                    }
-
-                    Button {
-                        activeSharePayload = BrowserSharePayload(items: [activePDF.localFileURL])
-                    } label: {
-                        Label(L("Share Original PDF…"), systemImage: "square.and.arrow.up")
-                    }
-                }
-            } label: {
-                omniboxLeadingIconView
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(L("PDF Reader Options"))
-            .accessibilityIdentifier("browser-shield-button")
-        } else if let host = session.currentBypassableHost, !isStartPageVisible {
-            let tabIsPrivate = session.isPrivate
-            let isSecure = session.isSecureConnection && session.currentURL?.scheme?.lowercased() == "https"
-            let currentZoom = browserStore.effectivePageZoom(forHost: host, isPrivate: tabIsPrivate)
-            let zoomPercent = Int((currentZoom * 100).rounded())
-            let siteShieldEnabled = browserStore.effectiveShieldEnabled(forHost: host, isPrivate: tabIsPrivate)
-            let siteDarkEnabled = browserStore.effectiveAutoDark(forHost: host, isPrivate: tabIsPrivate)
-            let isDesktopSite = (browserStore.effectiveUserAgent(forHost: host, isPrivate: tabIsPrivate) == .macosSafari)
-
-            Menu {
-                Section(isSecure ? L("Secure HTTPS · \(host)") : L("Not Secure HTTP · \(host)")) {
-                    Label(
-                        isSecure ? L("Encrypted Connection") : L("Connection Not Encrypted"),
-                        systemImage: isSecure ? "lock.fill" : "exclamationmark.triangle"
-                    )
-                }
-
-                Section(L("Page Zoom · \(zoomPercent)%")) {
-                    ControlGroup {
-                        Button {
-                            stepSiteZoom(forHost: host, direction: -1)
-                        } label: {
-                            Label(L("Zoom Out −"), systemImage: "minus.magnifyingglass")
-                        }
-                        .disabled(currentZoom <= SiteRuleRecord.minPageZoom + 0.01)
-
-                        Button {
-                            applySiteZoom(1.0, forHost: host)
-                        } label: {
-                            Label(L("Reset 100%"), systemImage: "arrow.uturn.backward")
-                        }
-                        .disabled(abs(currentZoom - 1.0) < 0.01)
-
-                        Button {
-                            stepSiteZoom(forHost: host, direction: 1)
-                        } label: {
-                            Label(L("Zoom In +"), systemImage: "plus.magnifyingglass")
-                        }
-                        .disabled(currentZoom >= SiteRuleRecord.maxPageZoom - 0.01)
-                    }
-                }
-
-                Section {
-                    Toggle(
-                        isOn: Binding(
-                            get: { siteShieldEnabled },
-                            set: { enabled in
-                                browserStore.updateSiteRule(
-                                    forHost: host,
-                                    shieldMode: enabled ? 1 : -1,
-                                    isPrivate: tabIsPrivate
-                                )
-                            }
-                        )
-                    ) {
-                        Label(L("Per-Site Shield"), systemImage: siteShieldEnabled ? "checkmark.shield.fill" : "shield.slash")
-                    }
-
-                    Toggle(
-                        isOn: Binding(
-                            get: { siteDarkEnabled },
-                            set: { enabled in
-                                browserStore.updateSiteRule(
-                                    forHost: host,
-                                    darkMode: enabled ? 1 : -1,
-                                    isPrivate: tabIsPrivate
-                                )
-                            }
-                        )
-                    ) {
-                        Label(L("Dark Mode on Site"), systemImage: siteDarkEnabled ? "moon.stars.fill" : "moon")
-                    }
-
-                    Menu {
-                        Section(L("Theme Preset")) {
-                            Picker(L("Web Theme"), selection: $browserStore.webDarkThemePreset) {
-                                ForEach(DarkReaderEngine.WebDarkThemePreset.allCases) { preset in
-                                    Text(preset.title).tag(preset)
-                                }
-                            }
-                        }
-
-                        Section(L("Global Mode")) {
-                            Picker(L("Web Dark Mode"), selection: $browserStore.webDarkModeBehavior) {
-                                ForEach(DarkReaderEngine.WebDarkModeBehavior.allCases) { mode in
-                                    Text(mode.title).tag(mode)
-                                }
-                            }
-                        }
-                    } label: {
-                        Label(
-                            L("Web Theme (\(browserStore.webDarkThemePreset.title))"),
-                            systemImage: "circle.lefthalf.filled"
-                        )
-                    }
-
-                    Toggle(
-                        isOn: Binding(
-                            get: { isDesktopSite },
-                            set: { useDesktop in
-                                browserStore.updateSiteRule(
-                                    forHost: host,
-                                    uaMode: useDesktop ? 2 : 1,
-                                    isPrivate: tabIsPrivate
-                                )
-                            }
-                        )
-                    ) {
-                        Label(L("Request Desktop Website"), systemImage: "laptopcomputer")
-                    }
-                }
-
-                Section {
-                    Button {
-                        session.rotateFingerprintAndReload()
-                    } label: {
-                        Label(L("Rotate Fingerprint & Reload"), systemImage: "viewfinder.circle")
-                    }
-
-                    Button {
-                        isShowingShieldSheet = true
-                    } label: {
-                        Label(
-                            L("Shield & Filters (\(shieldBadgeTitle))…"),
-                            systemImage: "slider.horizontal.3"
-                        )
-                    }
-                }
-            } label: {
-                omniboxLeadingIconView
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(omniboxShieldAccessibilityLabel)
-            .accessibilityIdentifier("browser-shield-button")
-        } else {
-            Button {
-                isShowingShieldSheet = true
-            } label: {
-                omniboxLeadingIconView
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(omniboxShieldAccessibilityLabel)
-            .accessibilityIdentifier("browser-shield-button")
-        }
-    }
-
-    private var omniboxLeadingIconView: some View {
-        Image(systemName: omniboxLeadingIcon)
-            .symbolRenderingMode(.monochrome)
-            .foregroundStyle(omniboxLeadingColor)
-            .font(.system(size: 13, weight: .semibold))
-            .contentTransition(.symbolEffect(.replace))
-            .frame(width: 36, height: 36)
-            .contentShape(Rectangle())
+        BrowserOmniboxExpandedContent(
+            session: session,
+            browserStore: browserStore,
+            contentBlocker: contentBlocker,
+            addressInput: $addressInput,
+            addressInputValue: addressInput,
+            isAddressEditing: $isAddressEditing,
+            isAddressEditingValue: isAddressEditing,
+            isStartPageVisible: isStartPageVisible,
+            hasActivePageOrLoad: hasActivePageOrLoad,
+            omniboxFocusTrigger: omniboxFocusTrigger,
+            omniboxDismissTrigger: omniboxDismissTrigger,
+            onSubmit: { handleOmniboxSubmit($0) },
+            onOpenDownloadsTab: onOpenDownloadsTab,
+            onSaveActivePDFToVault: { saveActivePDFToVault() },
+            onSharePayload: { activeSharePayload = $0 },
+            onStepSiteZoom: { stepSiteZoom(forHost: $0, direction: $1) },
+            onApplySiteZoom: { applySiteZoom($0, forHost: $1) },
+            onShowShieldSheet: { isShowingShieldSheet = true },
+            onOpenNewProfile: { isShowingNewProfileSheet = true },
+            onOpenProfiles: { isShowingProfilesSheet = true }
+        )
+        .equatable()
     }
 
     private var omniboxAutocompleteDropdown: some View {
@@ -1658,6 +1004,124 @@ struct CleanroomBrowserWorkspaceView: View {
         .accessibilityIdentifier("omnibox-autocomplete-dropdown")
     }
 
+    private func elementPickerControlBar(mode: ElementPickerMode, state: ElementPickerState?) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: mode == .zapper ? "bolt.fill" : "viewfinder")
+                .symbolRenderingMode(.monochrome)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(mode == .zapper ? tokens.statusDanger : tokens.accent)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(mode == .zapper ? L("Element Zapper") : L("Element Picker"))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+                if mode == .zapper {
+                    let zapped = state?.zappedCount ?? 0
+                    Text(zapped > 0 ? "\(zapped) \(L("Elements Hidden"))" : L("Tap elements to hide"))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                } else {
+                    let sel = state?.selector ?? ""
+                    let matches = state?.matchCount ?? 0
+                    Text(sel.isEmpty ? L("Tap an element to block") : "\(sel) (\(matches))")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            if mode == .zapper {
+                Button {
+                    session.undoLastZappedElement()
+                } label: {
+                    Label(L("Undo"), systemImage: "arrow.uturn.backward")
+                        .labelStyle(.iconOnly)
+                        .font(.caption.weight(.semibold))
+                        .frame(width: 26, height: 26)
+                }
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.circle)
+                .controlSize(.mini)
+                .disabled((state?.zappedCount ?? 0) == 0)
+                .accessibilityLabel(L("Undo"))
+
+                Button {
+                    session.confirmElementPicker()
+                } label: {
+                    Text(L("Done"))
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+                .controlSize(.mini)
+                .tint(tokens.accent)
+            } else {
+                Button {
+                    session.stepElementPicker(direction: 1)
+                } label: {
+                    Label(L("Parent"), systemImage: "arrow.up")
+                        .labelStyle(.iconOnly)
+                        .font(.caption.weight(.semibold))
+                        .frame(width: 24, height: 24)
+                }
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.circle)
+                .controlSize(.mini)
+                .disabled(state?.canStepParent != true)
+                .accessibilityLabel(L("Parent"))
+
+                Button {
+                    session.stepElementPicker(direction: -1)
+                } label: {
+                    Label(L("Child"), systemImage: "arrow.down")
+                        .labelStyle(.iconOnly)
+                        .font(.caption.weight(.semibold))
+                        .frame(width: 24, height: 24)
+                }
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.circle)
+                .controlSize(.mini)
+                .disabled(state?.canStepChild != true)
+                .accessibilityLabel(L("Child"))
+
+                Button {
+                    session.confirmElementPicker()
+                } label: {
+                    Text(L("Block"))
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+                .controlSize(.mini)
+                .tint(tokens.statusDanger)
+                .disabled((state?.selector ?? "").isEmpty)
+
+                Button {
+                    session.cancelElementPicker()
+                } label: {
+                    Image(systemName: "xmark")
+                        .symbolRenderingMode(.monochrome)
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(tokens.glassIconSecondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(L("Cancel"))
+            }
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, 8)
+        .padding(.vertical, 7)
+        .frame(maxWidth: 520)
+        .glassEffect(.regular, in: Capsule())
+        .accessibilityIdentifier("element-picker-control-bar")
+    }
+
     private func popupBlockedBanner(for blockedURL: URL) -> some View {
         HStack(spacing: 8) {
             Image(systemName: "rectangle.stack.badge.minus")
@@ -1705,6 +1169,147 @@ struct CleanroomBrowserWorkspaceView: View {
         .padding(.trailing, 8)
         .padding(.vertical, 6)
         .frame(maxWidth: 420)
+        .glassEffect(.regular, in: Capsule())
+    }
+
+    private func passwordSaveBanner(for offer: PendingPasswordSaveOffer) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "key.fill")
+                .symbolRenderingMode(.monochrome)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(tokens.accent)
+
+            VStack(alignment: .leading, spacing: 0) {
+                Text(offer.isUpdate ? L("Update Password?") : L("Save Password?"))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+                Text(offer.username.isEmpty ? offer.siteHost : "\(offer.username) · \(offer.siteHost)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            Button(offer.isUpdate ? L("Update") : L("Save")) {
+                Task {
+                    await session.acceptPendingPasswordSave()
+                    if let errorMessage = PasswordVaultStore.shared.lastSaveErrorMessage {
+                        showTransientToast(
+                            BrowserToastBanner(
+                                icon: "exclamationmark.triangle.fill",
+                                title: errorMessage,
+                                tint: tokens.statusDanger,
+                                actionTitle: nil,
+                                action: nil
+                            )
+                        )
+                    } else {
+                        showTransientToast(
+                            BrowserToastBanner(
+                                icon: "key.fill",
+                                title: offer.isUpdate ? L("Password updated") : L("Password saved"),
+                                tint: tokens.accent,
+                                actionTitle: nil,
+                                action: nil
+                            )
+                        )
+                    }
+                }
+            }
+            .font(.caption.weight(.semibold))
+            .buttonStyle(.borderedProminent)
+            .buttonBorderShape(.capsule)
+            .controlSize(.mini)
+            .tint(tokens.accent)
+
+            Button(L("Never")) {
+                Task {
+                    await session.neverSavePendingPasswordHost()
+                }
+            }
+            .font(.caption.weight(.medium))
+            .buttonStyle(.bordered)
+            .buttonBorderShape(.capsule)
+            .controlSize(.mini)
+
+            Button {
+                session.dismissPendingPasswordSave()
+            } label: {
+                Image(systemName: "xmark")
+                    .symbolRenderingMode(.monochrome)
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(tokens.glassIconSecondary)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(L("Dismiss"))
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, 8)
+        .padding(.vertical, 6)
+        .frame(maxWidth: 480)
+        .glassEffect(.regular, in: Capsule())
+    }
+
+    private var passwordAutofillBanner: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "key.fill")
+                .symbolRenderingMode(.monochrome)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(tokens.accent)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(session.matchingSavedPasswords.prefix(4)) { entry in
+                        Button {
+                            Task {
+                                let filled = await session.autofillPassword(entry: entry)
+                                if filled {
+                                    showTransientToast(
+                                        BrowserToastBanner(
+                                            icon: "key.fill",
+                                            title: L("Filled password"),
+                                            tint: tokens.accent,
+                                            actionTitle: nil,
+                                            action: nil
+                                        )
+                                    )
+                                }
+                            }
+                        } label: {
+                            Text(entry.username.isEmpty ? entry.siteHost : entry.username)
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                        }
+                        .buttonStyle(.bordered)
+                        .buttonBorderShape(.capsule)
+                        .controlSize(.mini)
+                        .tint(tokens.accent)
+                    }
+                }
+            }
+
+            Button {
+                session.isPasswordFieldFocused = false
+            } label: {
+                Image(systemName: "xmark")
+                    .symbolRenderingMode(.monochrome)
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(tokens.glassIconSecondary)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(L("Dismiss"))
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, 8)
+        .padding(.vertical, 6)
+        .frame(maxWidth: 460)
         .glassEffect(.regular, in: Capsule())
     }
 
@@ -2303,6 +1908,648 @@ struct CleanroomBrowserWorkspaceView: View {
         let n = min(max(activeScopeTabCount, 1), 50)
         return "\(n).square"
     }
+}
+
+// MARK: - Isolated Chrome Subviews (Preventing `@Observable` Storms Across macOS Progress & iOS 120 Hz Scroll)
+
+private struct BrowserOverflowMenuActions {
+    let onOpenDownloadsTab: () -> Void
+    let onSaveActivePDFToVault: () -> Void
+    let onSharePayload: (BrowserSharePayload) -> Void
+    let onExportCurrentPageAsPDF: () -> Void
+    let onShowToast: (BrowserToastBanner) -> Void
+    let onEditFavorite: (FavoriteEditorTarget) -> Void
+    let onOpenNewProfile: () -> Void
+    let onOpenProfiles: () -> Void
+    let onOpenBookmarksHistory: () -> Void
+    let onOpenPasswords: () -> Void
+    let onOpenClearData: () -> Void
+}
+
+private struct BrowserOverflowMenuSections: View, Equatable {
+    @Environment(\.dysprosiumTokens) private var tokens
+    let session: CleanroomWebKitSession
+    let browserStore: CleanroomBrowserStore
+    let actions: BrowserOverflowMenuActions
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.session === rhs.session && lhs.browserStore === rhs.browserStore
+    }
+
+    var body: some View {
+        Section {
+            if session.activePDF == nil && session.backHistoryItems.count > 1 {
+                Menu {
+                    Button {
+                        session.navigateBack()
+                    } label: {
+                        Label(L("Go Back"), systemImage: "chevron.left")
+                    }
+                    Divider()
+                    ForEach(session.backHistoryItems) { item in
+                        Button {
+                            session.navigateBackForward(offset: item.id)
+                        } label: {
+                            Label(
+                                item.title.isEmpty ? (item.url.host() ?? item.url.absoluteString) : item.title,
+                                systemImage: "clock"
+                            )
+                        }
+                    }
+                } label: {
+                    Label(L("Back"), systemImage: "chevron.left")
+                }
+            } else {
+                Button {
+                    session.navigateBack()
+                } label: {
+                    Label(L("Back"), systemImage: "chevron.left")
+                }
+                .disabled(!session.canGoBack)
+            }
+
+            if session.activePDF == nil && session.forwardHistoryItems.count > 1 {
+                Menu {
+                    Button {
+                        session.navigateForward()
+                    } label: {
+                        Label(L("Go Forward"), systemImage: "chevron.right")
+                    }
+                    Divider()
+                    ForEach(session.forwardHistoryItems) { item in
+                        Button {
+                            session.navigateBackForward(offset: item.id)
+                        } label: {
+                            Label(
+                                item.title.isEmpty ? (item.url.host() ?? item.url.absoluteString) : item.title,
+                                systemImage: "clock"
+                            )
+                        }
+                    }
+                } label: {
+                    Label(L("Forward"), systemImage: "chevron.right")
+                }
+            } else {
+                Button {
+                    session.navigateForward()
+                } label: {
+                    Label(L("Forward"), systemImage: "chevron.right")
+                }
+                .disabled(!session.canGoForward)
+            }
+
+            if !session.currentURLString.isEmpty {
+                Button {
+                    session.reloadCurrentContent()
+                } label: {
+                    Label(
+                        session.activePDF != nil ? L("Reload PDF") : L("Reload Webpage"),
+                        systemImage: "arrow.clockwise"
+                    )
+                }
+            }
+        }
+
+        if !session.currentURLString.isEmpty {
+            Section {
+                Button {
+                    if let activePDF = session.activePDF {
+                        withAnimation(.snappy(duration: 0.2)) {
+                            activePDF.isSearchVisible = true
+                        }
+                    } else {
+                        session.presentFindInPage()
+                    }
+                } label: {
+                    Label(
+                        session.activePDF != nil ? L("Find in PDF") : L("Find on Page"),
+                        systemImage: "doc.text.magnifyingglass"
+                    )
+                }
+
+                if let activePDF = session.activePDF {
+                    Button {
+                        if activePDF.isSavedInVault {
+                            actions.onOpenDownloadsTab()
+                        } else {
+                            actions.onSaveActivePDFToVault()
+                        }
+                    } label: {
+                        Label(
+                            activePDF.isSavedInVault
+                                ? L("View Saved PDF in Downloads")
+                                : L("Save PDF to Downloads (\(activePDF.formattedFileSize))"),
+                            systemImage: activePDF.isSavedInVault ? "checkmark.circle.fill" : "arrow.down.to.line"
+                        )
+                    }
+
+                    Button {
+                        actions.onSharePayload(BrowserSharePayload(items: [activePDF.localFileURL]))
+                    } label: {
+                        Label(L("Share Original PDF…"), systemImage: "square.and.arrow.up")
+                    }
+                } else {
+                    if let shareURL = session.currentURL {
+                        Button {
+                            actions.onSharePayload(BrowserSharePayload(items: [shareURL]))
+                        } label: {
+                            Label(L("Share Page…"), systemImage: "square.and.arrow.up")
+                        }
+                    }
+
+                    Button {
+                        actions.onExportCurrentPageAsPDF()
+                    } label: {
+                        Label(L("Save as PDF…"), systemImage: "doc.richtext")
+                    }
+                }
+
+                if session.currentURL?.isFileURL != true {
+                    Button {
+                        UIPasteboard.general.string = session.currentURLString
+                        actions.onShowToast(
+                            BrowserToastBanner(
+                                icon: "doc.on.doc",
+                                title: L("Copied Link"),
+                                tint: tokens.accent,
+                                actionTitle: nil,
+                                action: nil
+                            )
+                        )
+                    } label: {
+                        Label(L("Copy Link"), systemImage: "doc.on.doc")
+                    }
+                }
+
+                if let existing = browserStore.existingBookmark(for: session.currentURLString) {
+                    Button {
+                        actions.onEditFavorite(.edit(existing))
+                    } label: {
+                        Label(L("Edit Favorite…"), systemImage: "star.fill")
+                    }
+
+                    Button(role: .destructive) {
+                        browserStore.removeBookmark(id: existing.id)
+                    } label: {
+                        Label(L("Remove Favorite"), systemImage: "star.slash")
+                    }
+                } else {
+                    Button {
+                        let title = session.pageTitle.isEmpty ? session.displayHost : session.pageTitle
+                        actions.onEditFavorite(.prefilled(
+                            title: title,
+                            urlString: session.currentURLString,
+                            defaultFolderID: nil
+                        ))
+                    } label: {
+                        Label(L("Add to Favorites…"), systemImage: "star")
+                    }
+                }
+            }
+        }
+
+        Section {
+            if browserStore.isMultiProfileEnabled {
+                Menu {
+                    ProfileSwitcherMenuContent(
+                        browserStore: browserStore,
+                        selectedProfileID: session.isPrivate ? "" : browserStore.activeProfileID,
+                        onNewProfile: actions.onOpenNewProfile,
+                        onManageProfiles: actions.onOpenProfiles
+                    )
+                } label: {
+                    Label(L("Profile: \(browserStore.activeProfile.localizedDisplayName)"), systemImage: browserStore.activeProfile.symbolName)
+                }
+            } else {
+                Button {
+                    actions.onOpenNewProfile()
+                } label: {
+                    Label(L("New Profile…"), systemImage: "person.crop.circle.badge.plus")
+                }
+            }
+
+            Button {
+                actions.onOpenBookmarksHistory()
+            } label: {
+                Label(L("Bookmarks & History"), systemImage: "book")
+            }
+
+            if !session.matchingSavedPasswords.isEmpty {
+                Menu {
+                    ForEach(session.matchingSavedPasswords) { entry in
+                        Button {
+                            Task {
+                                let filled = await session.autofillPassword(entry: entry)
+                                if filled {
+                                    actions.onShowToast(
+                                        BrowserToastBanner(
+                                            icon: "key.fill",
+                                            title: L("Filled password"),
+                                            tint: tokens.accent,
+                                            actionTitle: nil,
+                                            action: nil
+                                        )
+                                    )
+                                }
+                            }
+                        } label: {
+                            Label(
+                                entry.username.isEmpty ? entry.siteHost : "\(entry.username) · \(entry.siteHost)",
+                                systemImage: "key.fill"
+                            )
+                        }
+                    }
+                } label: {
+                    Label(L("Autofill Password"), systemImage: "key.horizontal.fill")
+                }
+            }
+
+            Button {
+                actions.onOpenPasswords()
+            } label: {
+                Label(L("Passwords"), systemImage: "key.fill")
+            }
+
+            #if !targetEnvironment(macCatalyst)
+            IOSEgressIPMenuButton { snap in
+                actions.onShowToast(
+                    BrowserToastBanner(
+                        icon: "network",
+                        title: "\(snap.compactBadgeText) · \(snap.ip)",
+                        tint: tokens.accent,
+                        actionTitle: nil,
+                        action: nil
+                    )
+                )
+            }
+            #endif
+
+            Button {
+                browserStore.openNewTab(isPrivate: false, activate: true)
+            } label: {
+                Label(L("New Tab"), systemImage: "plus.square")
+            }
+
+            Button {
+                browserStore.openNewTab(isPrivate: true, activate: true)
+            } label: {
+                Label(L("New Private Tab"), systemImage: "hand.raised")
+            }
+
+            Button(role: .destructive) {
+                actions.onOpenClearData()
+            } label: {
+                Label(L("Clear Browsing Data…"), systemImage: "trash.slash")
+            }
+        }
+    }
+}
+
+private struct BrowserHorizontalBackButton: View, Equatable {
+    @Environment(\.dysprosiumTokens) private var tokens
+    let session: CleanroomWebKitSession
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.session === rhs.session
+    }
+
+    var body: some View {
+        Menu {
+            ForEach(session.backHistoryItems) { item in
+                Button {
+                    session.navigateBackForward(offset: item.id)
+                } label: {
+                    Label(
+                        item.title.isEmpty ? (item.url.host() ?? item.url.absoluteString) : item.title,
+                        systemImage: "clock"
+                    )
+                }
+            }
+        } label: {
+            Image(systemName: "chevron.left")
+                .symbolRenderingMode(.monochrome)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(tokens.glassIconPrimary)
+                .frame(width: 36, height: 36)
+                .glassEffect(.regular.interactive(), in: Circle())
+                .contentShape(Circle())
+        } primaryAction: {
+            session.navigateBack()
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(L("Back"))
+        .accessibilityIdentifier("browser-back-button")
+    }
+}
+
+private struct BrowserCompactTrailingCapsule: View, Equatable {
+    @Environment(\.dysprosiumTokens) private var tokens
+    let session: CleanroomWebKitSession
+    let browserStore: CleanroomBrowserStore
+    let activeScopeTabCount: Int
+    let tabsToolbarSymbol: String
+    let capsuleWidth: CGFloat
+    let onToggleRadar: () -> Void
+    let onOpenTabs: () -> Void
+    let overflowActions: BrowserOverflowMenuActions
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.session === rhs.session
+            && lhs.browserStore === rhs.browserStore
+            && lhs.activeScopeTabCount == rhs.activeScopeTabCount
+            && lhs.tabsToolbarSymbol == rhs.tabsToolbarSymbol
+            && lhs.capsuleWidth == rhs.capsuleWidth
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Button(action: onToggleRadar) {
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: "dot.radiowaves.left.and.right")
+                        .symbolRenderingMode(.monochrome)
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(tokens.glassIconPrimary)
+                        .symbolEffect(.variableColor.iterative, isActive: session.isProbingMedia || session.activeProbeCount > 0)
+                        .frame(width: 28, height: 28)
+
+                    let radarCount = session.discoveredMediaBadgeCount
+                    if radarCount > 0 {
+                        Text(radarCount > 99 ? "99+" : "\(radarCount)")
+                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                            .foregroundStyle(tokens.onAccent)
+                            .padding(.horizontal, 3.5)
+                            .padding(.vertical, 1)
+                            .background(tokens.accent, in: Capsule())
+                            .offset(x: 2, y: 2)
+                    }
+                }
+                .frame(width: 36, height: 36)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(
+                session.discoveredMediaBadgeCount == 0
+                    ? L("Media Radar")
+                    : L("Media Radar (\(session.discoveredMediaBadgeCount))")
+            )
+            .accessibilityIdentifier("browser-radar-button")
+
+            Button(action: onOpenTabs) {
+                Image(systemName: tabsToolbarSymbol)
+                    .symbolRenderingMode(.monochrome)
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(
+                        session.isPrivate
+                            ? tokens.privateAccent
+                            : (browserStore.isMultiProfileEnabled ? tokens.accent : tokens.glassIconPrimary)
+                    )
+                    .frame(width: 36, height: 36)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(
+                session.isPrivate
+                    ? L("Private Tabs (\(activeScopeTabCount))")
+                    : L("Tabs (\(activeScopeTabCount))")
+            )
+            .accessibilityIdentifier("browser-tabs-button")
+
+            Menu {
+                BrowserOverflowMenuSections(
+                    session: session,
+                    browserStore: browserStore,
+                    actions: overflowActions
+                )
+            } label: {
+                Image(systemName: "ellipsis")
+                    .symbolRenderingMode(.monochrome)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(tokens.glassIconPrimary)
+                    .frame(width: 36, height: 36)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(L("More"))
+            .accessibilityIdentifier("browser-more-button")
+        }
+        .padding(.horizontal, 4)
+        .frame(width: capsuleWidth, height: 36)
+        .glassEffect(.regular.interactive(), in: Capsule())
+    }
+}
+
+private struct BrowserOmniboxExpandedContent: View, Equatable {
+    @Environment(\.dysprosiumTokens) private var tokens
+    let session: CleanroomWebKitSession
+    let browserStore: CleanroomBrowserStore
+    let contentBlocker: CleanroomContentBlocker
+    @Binding var addressInput: String
+    let addressInputValue: String
+    @Binding var isAddressEditing: Bool
+    let isAddressEditingValue: Bool
+    let isStartPageVisible: Bool
+    let hasActivePageOrLoad: Bool
+    let omniboxFocusTrigger: Int
+    let omniboxDismissTrigger: Int
+    let onSubmit: (String) -> Void
+    let onOpenDownloadsTab: () -> Void
+    let onSaveActivePDFToVault: () -> Void
+    let onSharePayload: (BrowserSharePayload) -> Void
+    let onStepSiteZoom: (String, Int) -> Void
+    let onApplySiteZoom: (Double, String) -> Void
+    let onShowShieldSheet: () -> Void
+    let onOpenNewProfile: () -> Void
+    let onOpenProfiles: () -> Void
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.session === rhs.session
+            && lhs.browserStore === rhs.browserStore
+            && lhs.contentBlocker === rhs.contentBlocker
+            && lhs.addressInputValue == rhs.addressInputValue
+            && lhs.isAddressEditingValue == rhs.isAddressEditingValue
+            && lhs.isStartPageVisible == rhs.isStartPageVisible
+            && lhs.hasActivePageOrLoad == rhs.hasActivePageOrLoad
+            && lhs.omniboxFocusTrigger == rhs.omniboxFocusTrigger
+            && lhs.omniboxDismissTrigger == rhs.omniboxDismissTrigger
+    }
+
+    var body: some View {
+        let showProfileChip = browserStore.isMultiProfileEnabled && !session.isPrivate && !isAddressEditing
+        HStack(spacing: 4) {
+            omniboxShieldControl
+
+            OmniboxAddressField(
+                tabID: session.id,
+                placeholder: session.isPrivate ? L("Private search or URL…") : L("Search or enter website"),
+                focusTrigger: omniboxFocusTrigger,
+                dismissTrigger: omniboxDismissTrigger,
+                text: $addressInput,
+                isEditing: $isAddressEditing,
+                onSubmit: onSubmit
+            )
+            .frame(maxWidth: .infinity)
+            .frame(height: 22)
+
+            if showProfileChip {
+                omniboxProfileSwitcherChip
+            }
+
+            if !isAddressEditing && hasActivePageOrLoad {
+                Button {
+                    if session.isLoading {
+                        session.stopCurrentLoad()
+                    } else {
+                        session.reloadCurrentContent()
+                    }
+                } label: {
+                    Image(systemName: session.isLoading ? "xmark" : "arrow.clockwise")
+                        .symbolRenderingMode(.monochrome)
+                        .font(.system(size: 12.5, weight: session.isLoading ? .bold : .semibold))
+                        .foregroundStyle(tokens.glassIconSecondary)
+                        .frame(width: 36, height: 36)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(session.isLoading ? L("Stop Loading") : L("Refresh"))
+                .accessibilityIdentifier("browser-reload-button")
+            }
+        }
+        .padding(.leading, 3)
+        .padding(.trailing, (!isAddressEditing && (hasActivePageOrLoad || showProfileChip)) ? 3 : 10)
+    }
+
+    private var omniboxProfileSwitcherChip: some View {
+        let activeProfile = browserStore.activeProfile
+        return Menu {
+            ProfileSwitcherMenuContent(
+                browserStore: browserStore,
+                onNewProfile: onOpenNewProfile,
+                onManageProfiles: onOpenProfiles
+            )
+        } label: {
+            Image(systemName: activeProfile.symbolName)
+                .symbolRenderingMode(.monochrome)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(tokens.accent)
+                .frame(width: 26, height: 26)
+                .background(tokens.accentSubtleFill, in: Circle())
+                .frame(width: 36, height: 36)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(L("Profile: \(activeProfile.localizedDisplayName)"))
+        .accessibilityHint(L("Switch profile"))
+        .accessibilityIdentifier("browser-profile-chip")
+    }
+
+    @ViewBuilder
+    private var omniboxShieldControl: some View {
+        if let activePDF = session.activePDF {
+            @Bindable var bindableStore = browserStore
+            Menu {
+                Section("\(activePDF.suggestedFilename) · \(activePDF.formattedFileSize)") {
+                    Label(
+                        activePDF.isLocalFileSource ? L("Local PDF Document") : L("Online PDF · \(session.displayHost)"),
+                        systemImage: activePDF.isLocalFileSource ? "doc.richtext" : (session.isSecureConnection ? "lock.fill" : "globe")
+                    )
+                }
+
+                Section(L("Reading Appearance")) {
+                    Picker(L("PDF Appearance"), selection: $bindableStore.pdfAppearanceMode) {
+                        ForEach(PDFAppearanceMode.allCases) { mode in
+                            Label(mode.title, systemImage: mode.systemImage).tag(mode)
+                        }
+                    }
+                }
+
+                if activePDF.pageCount > 1 {
+                    Section(L("Page Layout")) {
+                        Picker(L("PDF Layout"), selection: $bindableStore.pdfDisplayLayoutMode) {
+                            ForEach(PDFDisplayLayoutMode.allCases) { mode in
+                                Label(mode.title, systemImage: mode.systemImage).tag(mode)
+                            }
+                        }
+                    }
+                }
+
+                Section(L("PDF Zoom")) {
+                    ControlGroup {
+                        Button {
+                            activePDF.dispatch(.zoomOut)
+                        } label: {
+                            Label(L("Zoom Out −"), systemImage: "minus.magnifyingglass")
+                        }
+                        Button {
+                            activePDF.dispatch(.resetZoom)
+                        } label: {
+                            Label(L("Fit Width"), systemImage: "arrow.uturn.backward")
+                        }
+                        Button {
+                            activePDF.dispatch(.zoomIn)
+                        } label: {
+                            Label(L("Zoom In +"), systemImage: "plus.magnifyingglass")
+                        }
+                    }
+                }
+
+                Section {
+                    Button {
+                        if activePDF.isSavedInVault {
+                            onOpenDownloadsTab()
+                        } else {
+                            onSaveActivePDFToVault()
+                        }
+                    } label: {
+                        Label(
+                            activePDF.isSavedInVault ? L("View in Downloads") : L("Save PDF to Downloads"),
+                            systemImage: activePDF.isSavedInVault ? "checkmark.circle.fill" : "arrow.down.to.line"
+                        )
+                    }
+
+                    Button {
+                        onSharePayload(BrowserSharePayload(items: [activePDF.localFileURL]))
+                    } label: {
+                        Label(L("Share Original PDF…"), systemImage: "square.and.arrow.up")
+                    }
+                }
+            } label: {
+                omniboxLeadingIconView
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(L("PDF Reader Options"))
+            .accessibilityIdentifier("browser-shield-button")
+        } else if let host = session.currentBypassableHost, !isStartPageVisible {
+            OmniboxSiteShieldMenu(
+                session: session,
+                browserStore: browserStore,
+                contentBlocker: contentBlocker,
+                host: host,
+                onStepSiteZoom: onStepSiteZoom,
+                onApplySiteZoom: onApplySiteZoom,
+                onShowShieldSheet: onShowShieldSheet,
+                label: {
+                    omniboxLeadingIconView
+                }
+            )
+        } else {
+            Button(action: onShowShieldSheet) {
+                omniboxLeadingIconView
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(omniboxShieldAccessibilityLabel)
+            .accessibilityIdentifier("browser-shield-button")
+        }
+    }
+
+    private var omniboxLeadingIconView: some View {
+        Image(systemName: omniboxLeadingIcon)
+            .symbolRenderingMode(.monochrome)
+            .foregroundStyle(omniboxLeadingColor)
+            .font(.system(size: 13, weight: .semibold))
+            .contentTransition(.symbolEffect(.replace))
+            .frame(width: 36, height: 36)
+            .contentShape(Rectangle())
+    }
 
     private var isShieldPausedOnCurrentSite: Bool {
         session.isShieldEnabled
@@ -2360,6 +2607,538 @@ struct CleanroomBrowserWorkspaceView: View {
         return contentBlocker.isSyncing ? L("Sync") : L("On")
     }
 }
+
+#if targetEnvironment(macCatalyst)
+/// Dedicated macOS Catalyst navigation bar isolating `backHistoryItems`, `forwardHistoryItems`,
+/// `discoveredMediaBadgeCount`, `isProbingMedia`, and `OmniboxLoadingProgressStrip` (`estimatedProgress`)
+/// from `CleanroomBrowserWorkspaceView.body` and `NativeWebKitHost`.
+private struct MacDesktopNavigationBar<OmniboxContent: View, OverflowMenuContent: View>: View {
+    @Environment(\.dysprosiumTokens) private var tokens
+    let session: CleanroomWebKitSession
+    let isAddressEditing: Bool
+    let onToggleRadar: () -> Void
+    let onShowToast: (BrowserToastBanner) -> Void
+    let omniboxContent: OmniboxContent
+    let overflowMenuContent: OverflowMenuContent
+
+    var body: some View {
+        HStack(spacing: 10) {
+            // Left: Back & Forward with history menus on press-and-hold.
+            HStack(spacing: 4) {
+                Menu {
+                    ForEach(session.backHistoryItems) { item in
+                        Button {
+                            session.navigateBackForward(offset: item.id)
+                        } label: {
+                            Label(
+                                item.title.isEmpty ? (item.url.host() ?? item.url.absoluteString) : item.title,
+                                systemImage: "clock"
+                            )
+                        }
+                    }
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(session.canGoBack ? Color.primary : Color.secondary.opacity(0.35))
+                        .frame(width: 28, height: 28)
+                        .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                } primaryAction: {
+                    if session.canGoBack { session.navigateBack() }
+                }
+                .buttonStyle(.plain)
+                .disabled(!session.canGoBack)
+                .accessibilityLabel(L("Back"))
+
+                Menu {
+                    ForEach(session.forwardHistoryItems) { item in
+                        Button {
+                            session.navigateBackForward(offset: item.id)
+                        } label: {
+                            Label(
+                                item.title.isEmpty ? (item.url.host() ?? item.url.absoluteString) : item.title,
+                                systemImage: "clock"
+                            )
+                        }
+                    }
+                } label: {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(session.canGoForward ? Color.primary : Color.secondary.opacity(0.35))
+                        .frame(width: 28, height: 28)
+                        .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                } primaryAction: {
+                    if session.canGoForward { session.navigateForward() }
+                }
+                .buttonStyle(.plain)
+                .disabled(!session.canGoForward)
+                .accessibilityLabel(L("Forward"))
+            }
+
+            // Center: Crisp desktop omnibox with inline shield, URL field, reload/stop, and isolated loading strip.
+            ZStack(alignment: .bottom) {
+                omniboxContent
+                    .frame(height: 32)
+                    .background(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(Color(.secondarySystemBackground))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .strokeBorder(
+                                isAddressEditing
+                                    ? (session.isPrivate ? tokens.privateAccent : tokens.accent).opacity(0.65)
+                                    : Color(.separator).opacity(0.4),
+                                lineWidth: isAddressEditing ? 1.5 : 0.5
+                            )
+                    )
+
+                OmniboxLoadingProgressStrip(
+                    session: session,
+                    accentColor: session.isPrivate ? tokens.privateAccent : tokens.accent
+                )
+                .clipShape(Capsule())
+                .allowsHitTesting(false)
+            }
+            .frame(maxWidth: 780)
+            .frame(maxWidth: .infinity)
+
+            // Right: Egress IP Pill + Media Radar + Overflow Menu.
+            HStack(spacing: 6) {
+                MacEgressIPButton {
+                    onShowToast(
+                        BrowserToastBanner(
+                            icon: "doc.on.doc",
+                            title: L("Copied IP"),
+                            tint: tokens.accent,
+                            actionTitle: nil,
+                            action: nil
+                        )
+                    )
+                }
+
+                Button(action: onToggleRadar) {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "dot.radiowaves.left.and.right")
+                            .symbolRenderingMode(.monochrome)
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(session.discoveredMediaBadgeCount > 0 ? tokens.accent : Color.secondary)
+                            .symbolEffect(.variableColor.iterative, isActive: session.isProbingMedia || session.activeProbeCount > 0)
+                            .frame(width: 30, height: 28)
+
+                        let radarCount = session.discoveredMediaBadgeCount
+                        if radarCount > 0 {
+                            Text(radarCount > 99 ? "99+" : "\(radarCount)")
+                                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                .foregroundStyle(tokens.onAccent)
+                                .padding(.horizontal, 3.5)
+                                .padding(.vertical, 0.5)
+                                .background(tokens.accent, in: Capsule())
+                                .offset(x: 4, y: -2)
+                        }
+                    }
+                    .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(
+                    session.discoveredMediaBadgeCount == 0
+                        ? L("Media Radar")
+                        : L("Media Radar (\(session.discoveredMediaBadgeCount))")
+                )
+                .help(L("Media Radar"))
+
+                Menu {
+                    overflowMenuContent
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 28)
+                        .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(L("More"))
+                .help(L("More"))
+            }
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 44)
+        .background(Color(.systemBackground))
+    }
+}
+#endif
+
+// MARK: - Isolated Omnibox Shield Menu & Egress Probe Leaf Views
+
+/// Isolates `session.pageShieldStats` and `CleanroomContentBlocker` observation into a dedicated leaf view
+/// so 550 ms blocked-resource telemetry deltas never re-evaluate `CleanroomBrowserWorkspaceView.body`.
+private struct OmniboxSiteShieldMenu<LeadingLabel: View>: View {
+    let session: CleanroomWebKitSession
+    @Bindable var browserStore: CleanroomBrowserStore
+    let contentBlocker: CleanroomContentBlocker
+    let host: String
+    let onStepSiteZoom: (String, Int) -> Void
+    let onApplySiteZoom: (Double, String) -> Void
+    let onShowShieldSheet: () -> Void
+    @ViewBuilder let label: () -> LeadingLabel
+
+    private var isShieldPausedOnSite: Bool {
+        session.isShieldEnabled
+            && !browserStore.effectiveShieldEnabled(forHost: host, isPrivate: session.isPrivate)
+    }
+
+    private var shieldBadgeTitle: String {
+        guard session.isShieldEnabled else { return L("Off") }
+        if isShieldPausedOnSite { return L("Paused") }
+        let n = contentBlocker.activeRuleCount
+        if n >= 1_000 {
+            return L("\(n / 1_000)k")
+        }
+        return contentBlocker.isSyncing ? L("Sync") : L("On")
+    }
+
+    private var accessibilityLabelText: String {
+        if isShieldPausedOnSite {
+            return L("Content Shield Paused on \(host)")
+        }
+        guard session.isShieldEnabled else {
+            return L("Content Shield Off")
+        }
+        return L("Content Shield Active on \(host) (\(shieldBadgeTitle))")
+    }
+
+    var body: some View {
+        let tabIsPrivate = session.isPrivate
+        let isSecure = session.isSecureConnection && session.currentURL?.scheme?.lowercased() == "https"
+        let currentZoom = browserStore.effectivePageZoom(forHost: host, isPrivate: tabIsPrivate)
+        let zoomPercent = Int((currentZoom * 100).rounded())
+        let siteShieldTier = browserStore.effectiveShieldTier(forHost: host, isPrivate: tabIsPrivate)
+        let siteDarkEnabled = browserStore.effectiveAutoDark(forHost: host, isPrivate: tabIsPrivate)
+        let isDesktopSite = (browserStore.effectiveUserAgent(forHost: host, isPrivate: tabIsPrivate) == .macosSafari)
+        let pageBlockedCount = session.pageShieldStats.totalBlockedCount
+        let recoverablePopupURL = session.lastBlockedPopupURL ?? session.pageShieldStats.lastBlockedPopupURL
+
+        Menu {
+            Section(isSecure ? L("Secure HTTPS · \(host)") : L("Not Secure HTTP · \(host)")) {
+                Label(
+                    isSecure ? L("Encrypted Connection") : L("Connection Not Encrypted"),
+                    systemImage: isSecure ? "lock.fill" : "exclamationmark.triangle"
+                )
+                Label(
+                    pageBlockedCount > 0
+                        ? "\(L("Site Shield")) · \(pageBlockedCount) \(L("Blocked"))"
+                        : (siteShieldTier.isEnabled ? L("Shield Active") : L("Shield Off")),
+                    systemImage: siteShieldTier.systemImage
+                )
+            }
+
+            Section(L("Page Zoom · \(zoomPercent)%")) {
+                ControlGroup {
+                    Button {
+                        onStepSiteZoom(host, -1)
+                    } label: {
+                        Label(L("Zoom Out −"), systemImage: "minus.magnifyingglass")
+                    }
+                    .disabled(currentZoom <= SiteRuleRecord.minPageZoom + 0.01)
+
+                    Button {
+                        onApplySiteZoom(1.0, host)
+                    } label: {
+                        Label(L("Reset 100%"), systemImage: "arrow.uturn.backward")
+                    }
+                    .disabled(abs(currentZoom - 1.0) < 0.01)
+
+                    Button {
+                        onStepSiteZoom(host, 1)
+                    } label: {
+                        Label(L("Zoom In +"), systemImage: "plus.magnifyingglass")
+                    }
+                    .disabled(currentZoom >= SiteRuleRecord.maxPageZoom - 0.01)
+                }
+            }
+
+            Section {
+                Picker(
+                    selection: Binding(
+                        get: { siteShieldTier },
+                        set: { nextTier in
+                            browserStore.updateSiteRule(
+                                forHost: host,
+                                shieldMode: nextTier.rawValue,
+                                isPrivate: tabIsPrivate
+                            )
+                        }
+                    )
+                ) {
+                    ForEach(SiteShieldTier.allCases, id: \.self) { tier in
+                        Label(tier.localizedTitle, systemImage: tier.systemImage).tag(tier)
+                    }
+                } label: {
+                    Label(
+                        "\(L("Site Shield")) (\(siteShieldTier.localizedTitle))",
+                        systemImage: siteShieldTier.systemImage
+                    )
+                }
+
+                if let recoverablePopupURL {
+                    Button {
+                        session.allowLastBlockedPopup()
+                    } label: {
+                        let popupHost = recoverablePopupURL.host() ?? ""
+                        Label(
+                            popupHost.isEmpty
+                                ? L("Allow Last Blocked Popup")
+                                : "\(L("Allow Last Blocked Popup")) (\(popupHost))",
+                            systemImage: "arrow.up.forward.square"
+                        )
+                    }
+                }
+
+                Button {
+                    session.startElementPicker(mode: .zapper)
+                } label: {
+                    Label(L("Zap Element"), systemImage: "bolt.fill")
+                }
+
+                Button {
+                    session.startElementPicker(mode: .picker)
+                } label: {
+                    Label(L("Pick & Block Element"), systemImage: "viewfinder")
+                }
+
+                Toggle(
+                    isOn: Binding(
+                        get: { siteDarkEnabled },
+                        set: { enabled in
+                            browserStore.updateSiteRule(
+                                forHost: host,
+                                darkMode: enabled ? 1 : -1,
+                                isPrivate: tabIsPrivate
+                            )
+                        }
+                    )
+                ) {
+                    Label(L("Dark Mode on Site"), systemImage: siteDarkEnabled ? "moon.stars.fill" : "moon")
+                }
+
+                Menu {
+                    Section(L("Theme Preset")) {
+                        Picker(L("Web Theme"), selection: $browserStore.webDarkThemePreset) {
+                            ForEach(DarkReaderEngine.WebDarkThemePreset.allCases) { preset in
+                                Text(preset.title).tag(preset)
+                            }
+                        }
+                    }
+
+                    Section(L("Global Mode")) {
+                        Picker(L("Web Dark Mode"), selection: $browserStore.webDarkModeBehavior) {
+                            ForEach(DarkReaderEngine.WebDarkModeBehavior.allCases) { mode in
+                                Text(mode.title).tag(mode)
+                            }
+                        }
+                    }
+                } label: {
+                    Label(
+                        L("Web Theme (\(browserStore.webDarkThemePreset.title))"),
+                        systemImage: "circle.lefthalf.filled"
+                    )
+                }
+
+                Toggle(
+                    isOn: Binding(
+                        get: { isDesktopSite },
+                        set: { useDesktop in
+                            browserStore.updateSiteRule(
+                                forHost: host,
+                                uaMode: useDesktop ? 2 : 1,
+                                isPrivate: tabIsPrivate
+                            )
+                        }
+                    )
+                ) {
+                    Label(L("Request Desktop Website"), systemImage: "laptopcomputer")
+                }
+            }
+
+            Section {
+                Button {
+                    session.rotateFingerprintAndReload()
+                } label: {
+                    Label(L("Rotate Fingerprint & Reload"), systemImage: "viewfinder.circle")
+                }
+
+                Button {
+                    onShowShieldSheet()
+                } label: {
+                    Label(
+                        L("Shield & Filters (\(shieldBadgeTitle))…"),
+                        systemImage: "slider.horizontal.3"
+                    )
+                }
+            }
+        } label: {
+            label()
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(accessibilityLabelText)
+        .accessibilityIdentifier("browser-shield-button")
+    }
+}
+
+#if targetEnvironment(macCatalyst)
+/// Isolates `NetworkEgressProbe.shared` observation so background egress refreshes never invalidate
+/// `CleanroomBrowserWorkspaceView.body`.
+private struct MacEgressIPButton: View {
+    let onCopiedIP: () -> Void
+    @State private var isShowingPopover: Bool = false
+    private var egressProbe = NetworkEgressProbe.shared
+
+    var body: some View {
+        Button {
+            egressProbe.refreshIfNeeded(maxAge: 60)
+            isShowingPopover.toggle()
+        } label: {
+            HStack(spacing: 4) {
+                if egressProbe.isRefreshing && egressProbe.snapshot == nil {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.7)
+                } else if let snap = egressProbe.snapshot {
+                    Text(snap.compactBadgeText)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                } else {
+                    Image(systemName: "network")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    Text(L("IP"))
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 26)
+            .background(Color(.secondarySystemFill).opacity(0.75), in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .help(
+            egressProbe.snapshot.map { "\($0.ip) · \($0.proxyLabel)" }
+                ?? L("Public IP")
+        )
+        .onAppear {
+            egressProbe.refreshIfNeeded()
+        }
+        .popover(isPresented: $isShowingPopover, arrowEdge: .top) {
+            egressIPPopoverContent
+        }
+    }
+
+    private var egressIPPopoverContent: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Label(L("Public Egress IP"), systemImage: "network")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                Button {
+                    egressProbe.refresh()
+                } label: {
+                    if egressProbe.isRefreshing {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.caption.weight(.semibold))
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(egressProbe.isRefreshing)
+                .accessibilityLabel(L("Refresh"))
+            }
+
+            Divider()
+
+            if let snap = egressProbe.snapshot {
+                HStack(spacing: 8) {
+                    Text(snap.ip)
+                        .font(.system(.body, design: .monospaced).weight(.semibold))
+                        .textSelection(.enabled)
+                    Spacer()
+                    Button {
+                        UIPasteboard.general.string = snap.ip
+                        isShowingPopover = false
+                        onCopiedIP()
+                    } label: {
+                        Image(systemName: "doc.on.doc")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .accessibilityLabel(L("Copy IP"))
+                }
+
+                if !snap.locationSummary.isEmpty {
+                    LabeledContent(L("Location")) {
+                        Text("\(snap.flagEmoji.map { "\($0) " } ?? "")\(snap.locationSummary)")
+                            .font(.caption)
+                    }
+                }
+
+                if let org = snap.organization, !org.isEmpty {
+                    LabeledContent(L("Network")) {
+                        Text(org)
+                            .font(.caption)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
+
+                LabeledContent(L("Proxy")) {
+                    Text(snap.proxyLabel)
+                        .font(.caption.monospaced())
+                }
+            } else if let err = egressProbe.lastError {
+                Text(err)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(L("Checking public IP…"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(14)
+        .frame(width: 280)
+    }
+}
+#else
+/// Isolates `NetworkEgressProbe.shared` observation for iOS/iPadOS overflow menus so egress probe updates
+/// never invalidate `CleanroomBrowserWorkspaceView.body`.
+private struct IOSEgressIPMenuButton: View {
+    let onShowSnapshotToast: (NetworkEgressSnapshot) -> Void
+    private var egressProbe = NetworkEgressProbe.shared
+
+    var body: some View {
+        Button {
+            if let snap = egressProbe.snapshot {
+                UIPasteboard.general.string = snap.ip
+                onShowSnapshotToast(snap)
+                egressProbe.refresh()
+            } else {
+                egressProbe.refresh()
+            }
+        } label: {
+            if let snap = egressProbe.snapshot {
+                Label("\(snap.compactBadgeText) · \(snap.ip)", systemImage: "network")
+            } else {
+                Label(L("Check Public IP"), systemImage: "network")
+            }
+        }
+    }
+}
+#endif
 
 // MARK: - Native UIKit `UITextField` Omnibox (`clearButtonMode = .whileEditing` + Select-All on Focus)
 
@@ -2645,9 +3424,9 @@ private struct BrowserFloatingTopChromeOverlay<
     let canSwipeSwitchTabs: Bool
     let onSwipeTabDelta: (Int) -> Void
     let onExpandFromPill: () -> Void
-    @ViewBuilder let omniboxExpandedContent: () -> OmniboxExpandedContent
-    @ViewBuilder let backButtonContent: () -> BackButtonContent
-    @ViewBuilder let trailingCapsuleContent: () -> TrailingCapsuleContent
+    let omniboxExpandedContent: OmniboxExpandedContent
+    let backButtonContent: BackButtonContent
+    let trailingCapsuleContent: TrailingCapsuleContent
 
     private var measuredCompactPillWidth: CGFloat {
         let hasIcon = isPrivate || isInsecureHTTP || profileSymbolName != nil
@@ -2677,7 +3456,7 @@ private struct BrowserFloatingTopChromeOverlay<
         GlassEffectContainer(spacing: 8) {
             ZStack(alignment: .topLeading) {
                 if showExpandedSiblings && hasBackButton {
-                    backButtonContent()
+                    backButtonContent
                         .glassEffectTransition(.materialize)
                         .offset(x: layout.leading, y: layout.top)
                         .transition(.opacity)
@@ -2686,7 +3465,7 @@ private struct BrowserFloatingTopChromeOverlay<
                 // Single persistent Liquid Glass capsule: smoothly morphs from 36 pt omnibox
                 // to 24 pt top-edge centered domain pill without ever unmounting `UITextField`.
                 ZStack {
-                    omniboxExpandedContent()
+                    omniboxExpandedContent
                         .opacity(expandedOpacity)
                         .allowsHitTesting(isExpandedInteractive)
                         .accessibilityHidden(!isExpandedInteractive)
@@ -2759,7 +3538,7 @@ private struct BrowserFloatingTopChromeOverlay<
 
                 if showExpandedSiblings {
                     let trailingX = max(layout.leading, viewportWidth - layout.trailing - trailingClusterWidth)
-                    trailingCapsuleContent()
+                    trailingCapsuleContent
                         .glassEffectTransition(.materialize)
                         .offset(x: trailingX, y: layout.top)
                         .transition(.opacity)
@@ -2781,10 +3560,13 @@ private final class NativeWebKitHostController: UIViewController {
     private var lastAppliedMaxViewportTop: CGFloat = -1
     private var lastAppliedTopInset: CGFloat = -1
     private var lastAppliedBottomInset: CGFloat = -1
+    private var isTopInsetFlooredByScroll: Bool = false
 
     weak var collapseModel: BrowserChromeCollapseModel? {
         didSet {
-            bindExternalCollapseCallback()
+            if oldValue !== collapseModel {
+                bindExternalCollapseCallback()
+            }
         }
     }
     var allowScrollCollapse: Bool = true {
@@ -2849,7 +3631,13 @@ private final class NativeWebKitHostController: UIViewController {
         guard let webView = hostedWebView else { return }
         let scrollView = webView.scrollView
         let p = allowScrollCollapse ? scrollState.progress : 0
+        #if targetEnvironment(macCatalyst)
+        // On Mac Catalyst, `NativeWebKitHost` sits below the macOS titlebar and `macDesktopNavigationBar`,
+        // so it must not inherit `window.safeAreaInsets.top` (the 38 pt titlebar band) as dead top padding.
+        let hardwareTop: CGFloat = 0
+        #else
         let hardwareTop = max(0, view.window?.safeAreaInsets.top ?? 0)
+        #endif
         let expandedTop = max(hardwareTop, desiredTopOverlayHeight)
         let desiredTop = max(hardwareTop, expandedTop * (1 - p))
         let currentOffsetY = scrollView.contentOffset.y
@@ -2857,6 +3645,7 @@ private final class NativeWebKitHostController: UIViewController {
         // clamps `contentOffset.y` upward under the user's finger or during status-bar transitions.
         let scrollFloorTop = min(expandedTop, max(0, -currentOffsetY))
         let effectiveTop = max(desiredTop, scrollFloorTop)
+        isTopInsetFlooredByScroll = (scrollFloorTop > desiredTop + 0.5)
         let effectiveBottom = max(0, view.safeAreaInsets.bottom)
 
         let topChanged = abs(lastAppliedTopInset - effectiveTop) > 0.5
@@ -2937,6 +3726,7 @@ private final class NativeWebKitHostController: UIViewController {
         lastAppliedMaxViewportTop = -1
         lastAppliedTopInset = -1
         lastAppliedBottomInset = -1
+        isTopInsetFlooredByScroll = false
         scrollState.reset()
         guard let webView else {
             syncContentScrollViewOwnership()
@@ -3009,7 +3799,7 @@ private final class NativeWebKitHostController: UIViewController {
             viewportHeight: scrollView.bounds.height,
             isUserDriven: isUserDriven
         )
-        if changed || (lastAppliedTopInset > 0.5 && scrollState.progress > 0.001) {
+        if changed || (scrollState.progress > 0.001 && (scrollView.contentOffset.y < 0 || isTopInsetFlooredByScroll)) {
             syncWebViewInsets()
         }
         if changed {

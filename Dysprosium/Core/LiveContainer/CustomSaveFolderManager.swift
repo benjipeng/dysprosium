@@ -81,6 +81,7 @@ public final class CustomSaveFolderManager {
     private var activeScopedURL: URL?
     private var pendingMoveSourceLease: URL?
     private var resolveTask: Task<Void, Never>?
+    @ObservationIgnored private var resolveGeneration: UInt64 = 0
 
     private init() {}
 
@@ -142,7 +143,10 @@ public final class CustomSaveFolderManager {
     // MARK: - Startup & Foreground Asynchronous Bookmark Resolution
 
     public func resolveInBackgroundIfNeeded() {
+        resolveGeneration &+= 1
+        let generation = resolveGeneration
         resolveTask?.cancel()
+        resolveTask = nil
         guard let record = Self.loadRecord() else {
             releaseScopedAccess()
             LiveContainerEnvironment.setActiveCustomDownloadsFolder(url: nil, displayBreadcrumb: nil)
@@ -166,21 +170,40 @@ public final class CustomSaveFolderManager {
             return
         }
 
-        // Fast-path: if already holding an active lease for this exact folder and it remains writable, keep it.
-        if let existing = activeScopedURL,
-           existing.standardizedFileURL.path == record.canonicalPathHint,
-           Self.verifyRealDirectoryReadWrite(at: existing) {
-            LiveContainerEnvironment.setActiveCustomDownloadsFolder(
-                url: existing,
-                displayBreadcrumb: record.breadcrumb
-            )
-            status = .customActive(url: existing, folderName: record.folderName, breadcrumb: record.breadcrumb)
-            return
+        // Fast-path: if already holding an active lease for this exact folder, verify off `@MainActor`
+        // so cold iCloud Drive / FileProvider revalidation on foreground resume never stalls UI.
+        let existingLease = activeScopedURL
+        let existingMatchesRecord = (existingLease?.standardizedFileURL.path == record.canonicalPathHint)
+        if !existingMatchesRecord {
+            isResolving = true
         }
-
-        isResolving = true
         resolveTask = Task { @MainActor [weak self] in
-            let resolved = await Task.detached(priority: .userInitiated) { () -> (url: URL, refreshedBookmark: Data?)? in
+            if existingMatchesRecord, let existing = existingLease {
+                let stillWritable = await Task.detached(priority: .userInitiated) {
+                    Self.verifyRealDirectoryReadWrite(at: existing)
+                }.value
+                guard let self, !Task.isCancelled, self.resolveGeneration == generation else { return }
+                if stillWritable,
+                   self.activeScopedURL?.standardizedFileURL.path == existing.standardizedFileURL.path {
+                    LiveContainerEnvironment.setActiveCustomDownloadsFolder(
+                        url: existing,
+                        displayBreadcrumb: record.breadcrumb
+                    )
+                    let targetStatus: Status = .customActive(
+                        url: existing,
+                        folderName: record.folderName,
+                        breadcrumb: record.breadcrumb
+                    )
+                    if self.status != targetStatus {
+                        self.status = targetStatus
+                    }
+                    self.resolveTask = nil
+                    return
+                }
+                self.isResolving = true
+            }
+
+            let resolved = await Task.detached(priority: .userInitiated) { () -> (url: URL, refreshedBookmark: Data?, granted: Bool)? in
                 var isStale = false
                 guard let url = Self.resolvePersistentBookmark(bookmarkData, isStale: &isStale) else {
                     return nil
@@ -197,13 +220,16 @@ public final class CustomSaveFolderManager {
                 } else {
                     refreshed = nil
                 }
-                return (url, refreshed)
+                return (url, refreshed, granted)
             }.value
 
-            guard let self, !Task.isCancelled else {
-                resolved?.url.stopAccessingSecurityScopedResource()
+            guard let self, !Task.isCancelled, self.resolveGeneration == generation else {
+                if let resolved, resolved.granted {
+                    resolved.url.stopAccessingSecurityScopedResource()
+                }
                 return
             }
+            self.resolveTask = nil
             self.isResolving = false
 
             guard let resolved else {
@@ -266,6 +292,10 @@ public final class CustomSaveFolderManager {
         _ pickedURL: URL,
         forceSwitchSharedTarget: Bool = false
     ) -> PickOutcome {
+        resolveGeneration &+= 1
+        resolveTask?.cancel()
+        resolveTask = nil
+        isResolving = false
         lastErrorMessage = nil
 
         if Self.isRejectedInboxOrTemporaryURL(pickedURL) {
@@ -382,6 +412,10 @@ public final class CustomSaveFolderManager {
 
     /// Resets storage back to Dysprosium's built-in default container across all LiveContainer hosts.
     public func resetToDefaultFolder() -> (offerMoveFrom: URL?, movableFileCount: Int) {
+        resolveGeneration &+= 1
+        resolveTask?.cancel()
+        resolveTask = nil
+        isResolving = false
         lastErrorMessage = nil
         releasePendingMoveSourceLease()
         let previousCustom = activeScopedURL
