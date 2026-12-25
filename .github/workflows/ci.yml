@@ -11,6 +11,7 @@ on:
       - "AGENTS.md"
       - "ARCHITECTURE.md"
       - "DesignAssets/**"
+      - "Version.xcconfig"
   pull_request:
     branches:
       - main
