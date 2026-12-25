@@ -616,10 +616,11 @@ final class ShieldP0Tests: XCTestCase {
                 if (el && typeof PointerEvent === 'function') {
                     el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientX: 50, clientY: 50 }));
                 }
+                return true;
             })();
             """)
         try await Task.sleep(for: .milliseconds(50))
-        _ = try? await wv.evaluateJavaScript("document.getElementById('hijack-overlay').click();")
+        _ = try? await wv.evaluateJavaScript("document.getElementById('hijack-overlay').click(); true;")
         var overlayNeutralized = false
         for _ in 0..<25 {
             try await Task.sleep(for: .milliseconds(50))

@@ -4113,7 +4113,7 @@ extension CleanroomWebKitSession: WKNavigationDelegate, WKUIDelegate, WKDownload
         return false
     }
 
-    private func freshClickGestureAudit(maxAge: Duration = .milliseconds(800)) -> ClickGestureAudit? {
+    private func freshClickGestureAudit(maxAge: Duration = .seconds(3)) -> ClickGestureAudit? {
         guard let audit = lastClickGestureAudit else { return nil }
         guard ContinuousClock.now - audit.recordedAt <= maxAge else {
             lastClickGestureAudit = nil
