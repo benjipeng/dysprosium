@@ -9,6 +9,10 @@ inputs:
   cache-prefix:
     description: Primary cache key prefix (e.g. dysprosium-ci or dysprosium-release)
     required: true
+  fallback-cache-prefix:
+    description: Optional secondary cache prefix for the same target platform (e.g. dysprosium-release for iOS CI)
+    required: false
+    default: ""
   derived-data-path:
     description: Workspace-relative DerivedData directory
     required: false
@@ -57,5 +61,4 @@ runs:
         key: ${{ inputs.cache-prefix }}-${{ steps.xcode.outputs.build }}-${{ hashFiles('Dysprosium/**/*.swift', 'DysprosiumTests/**/*.swift', 'Dysprosium.xcodeproj/**', 'Version.xcconfig') }}
         restore-keys: |
           ${{ inputs.cache-prefix }}-${{ steps.xcode.outputs.build }}-
-          dysprosium-ci-${{ steps.xcode.outputs.build }}-
-          dysprosium-release-${{ steps.xcode.outputs.build }}-
+          ${{ inputs.fallback-cache-prefix != '' && format('{0}-{1}-', inputs.fallback-cache-prefix, steps.xcode.outputs.build) || format('{0}-{1}-', inputs.cache-prefix, steps.xcode.outputs.build) }}

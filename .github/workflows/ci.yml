@@ -44,6 +44,7 @@ jobs:
         uses: ./.github/actions/setup-xcode
         with:
           cache-prefix: dysprosium-ci
+          fallback-cache-prefix: dysprosium-release
 
       - name: Run DysprosiumTests
         id: tests
@@ -91,6 +92,7 @@ jobs:
         uses: ./.github/actions/setup-xcode
         with:
           cache-prefix: dysprosium-ci-maccatalyst
+          fallback-cache-prefix: dysprosium-release-maccatalyst
           derived-data-path: DerivedData-MacCatalyst
 
       - name: Run DysprosiumTests (Mac Catalyst)

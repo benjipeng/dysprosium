@@ -4,6 +4,10 @@ run-name: "Release · ${{ github.ref_name }} · #${{ github.run_number }}"
 
 on:
   push:
+    branches:
+      - main
+    paths:
+      - "Version.xcconfig"
     tags:
       - "v*"
   workflow_dispatch:
@@ -24,6 +28,10 @@ on:
         description: "Optional GitHub Release tag override (must match v<MARKETING_VERSION> or v<MARKETING_VERSION>-*)"
         type: string
         default: ""
+      allow_overwrite:
+        description: "Allow updating an already-published GitHub Release (only for intentional asset replacement)"
+        type: boolean
+        default: false
       release_notes:
         description: "Optional extra notes prepended to the GitHub Release description"
         type: string
@@ -41,57 +49,192 @@ env:
   GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
 jobs:
-  build-and-release:
-    name: Test, Build & Publish iOS + macOS (Xcode 27.2)
-    runs-on: xcode-27
-    timeout-minutes: 55
+  plan:
+    name: Plan & Validate Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      should-release: ${{ steps.plan.outputs.should_release }}
+      release-tag: ${{ steps.plan.outputs.release_tag }}
+      version: ${{ steps.plan.outputs.version }}
+      build-number: ${{ steps.plan.outputs.build_number }}
+      publish-release: ${{ steps.plan.outputs.publish_release }}
+      run-tests: ${{ steps.plan.outputs.run_tests }}
+      prerelease: ${{ steps.plan.outputs.prerelease }}
+      allow-overwrite: ${{ steps.plan.outputs.allow_overwrite }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
 
-      - name: Fail-fast Version & Tag Parity Check
-        id: meta
+      - name: Resolve Release Plan & Guard Existing Releases
+        id: plan
         env:
           EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_RUN_TESTS: ${{ inputs.run_tests }}
           INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          INPUT_ALLOW_OVERWRITE: ${{ inputs.allow_overwrite }}
         run: |
           set -euo pipefail
+
           expected_tag=""
-          if [ "$EVENT_NAME" = "push" ]; then
+          if [ "$EVENT_NAME" = "push" ] && [ "$REF_TYPE" = "tag" ]; then
             expected_tag="$REF_NAME"
-          elif [ -n "$INPUT_RELEASE_TAG" ]; then
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_RELEASE_TAG" ]; then
             expected_tag="$INPUT_RELEASE_TAG"
           fi
+
+          meta_file="$(mktemp)"
+          trap 'rm -f "$meta_file"' EXIT
           bash scripts/version_metadata.sh \
             --file Version.xcconfig \
             --verify-tag "$expected_tag" \
-            --github-output "$GITHUB_OUTPUT"
+            --github-output "$meta_file"
+
+          VERSION="$(awk -F= '$1=="version"{print $2}' "$meta_file")"
+          BUILD_NUM="$(awk -F= '$1=="build_number"{print $2}' "$meta_file")"
+          RELEASE_TAG="$(awk -F= '$1=="release_tag"{print $2}' "$meta_file")"
+
+          tag_exists=false
+          set +e
+          git ls-remote --exit-code --tags origin "refs/tags/${RELEASE_TAG}" >/dev/null 2>&1
+          ls_rc=$?
+          set -e
+          if [ "$ls_rc" -eq 0 ]; then
+            tag_exists=true
+          elif [ "$ls_rc" -ne 2 ]; then
+            echo "Error: Failed to query remote tags (git ls-remote exited ${ls_rc})." >&2
+            exit "$ls_rc"
+          fi
+
+          release_exists=false
+          if release_err="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" 2>&1 >/dev/null)"; then
+            release_exists=true
+          elif ! grep -q "HTTP 404" <<< "$release_err"; then
+            echo "Error: Failed to query GitHub Releases: ${release_err}" >&2
+            exit 1
+          fi
+
+          should_release=true
+          publish_release=true
+          run_tests=true
+          prerelease=false
+          allow_overwrite=false
+
+          if [[ "$RELEASE_TAG" == *-* ]]; then
+            prerelease=true
+          fi
+
+          if [ "$EVENT_NAME" = "push" ] && [ "$REF_TYPE" = "branch" ]; then
+            if [ "$tag_exists" = "true" ] || [ "$release_exists" = "true" ]; then
+              should_release=false
+              publish_release=false
+              echo "Skipping auto-release on ${REF_NAME}: '${RELEASE_TAG}' already exists (tag_exists=${tag_exists}, release_exists=${release_exists})."
+              cat <<EOF >> "$GITHUB_STEP_SUMMARY"
+          ## Release Skipped · \`${RELEASE_TAG}\` Already Exists
+
+          \`Version.xcconfig\` changed on \`${REF_NAME}\`, but \`${RELEASE_TAG}\` already exists (\`tag_exists=${tag_exists}\`, \`release_exists=${release_exists}\`).
+          Bump \`DYSPROSIUM_MARKETING_VERSION\` and \`DYSPROSIUM_CURRENT_PROJECT_VERSION\` in \`Version.xcconfig\` to automatically publish a new GitHub Release.
+          EOF
+            fi
+          elif [ "$EVENT_NAME" = "push" ] && [ "$REF_TYPE" = "tag" ]; then
+            allow_overwrite=true
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            publish_release="${INPUT_PUBLISH_RELEASE:-true}"
+            run_tests="${INPUT_RUN_TESTS:-true}"
+            allow_overwrite="${INPUT_ALLOW_OVERWRITE:-false}"
+            if [ "${INPUT_PRERELEASE:-false}" = "true" ]; then
+              prerelease=true
+            fi
+            if [ "$publish_release" = "true" ] && [ "$release_exists" = "true" ] && [ "$allow_overwrite" != "true" ]; then
+              echo "Error: GitHub Release '${RELEASE_TAG}' already exists. Bump Version.xcconfig for a new version, pass a prerelease release_tag (e.g. 'v${VERSION}-rc.1'), or set allow_overwrite=true." >&2
+              exit 1
+            fi
+          fi
+
+          {
+            echo "should_release=${should_release}"
+            echo "version=${VERSION}"
+            echo "build_number=${BUILD_NUM}"
+            echo "release_tag=${RELEASE_TAG}"
+            echo "publish_release=${publish_release}"
+            echo "run_tests=${run_tests}"
+            echo "prerelease=${prerelease}"
+            echo "allow_overwrite=${allow_overwrite}"
+          } >> "$GITHUB_OUTPUT"
+
+  build-ios:
+    name: Test & Build iOS IPA (Xcode 27.2)
+    needs: plan
+    if: needs.plan.outputs.should-release == 'true'
+    runs-on: xcode-27
+    timeout-minutes: 40
+    outputs:
+      ipa-name: ${{ steps.pkg.outputs.ipa-name }}
+      ipa-sha256: ${{ steps.pkg.outputs.ipa-sha256 }}
+      ipa-size: ${{ steps.pkg.outputs.ipa-size }}
+      sdk-version: ${{ steps.pkg.outputs.sdk-version }}
+      xcode-version: ${{ steps.xcode.outputs.version }}
+      xcode-build: ${{ steps.xcode.outputs.build }}
+      artifact-name: Dysprosium-v${{ needs.plan.outputs.version }}_b${{ needs.plan.outputs.build-number }}-arm64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
 
       - name: Setup Xcode 27.2 & iOS Cache
         id: xcode
         uses: ./.github/actions/setup-xcode
         with:
           cache-prefix: dysprosium-release
+          fallback-cache-prefix: dysprosium-ci
 
       - name: Run DysprosiumTests Gate (iOS Simulator)
-        if: github.event_name == 'push' || inputs.run_tests == true
+        if: needs.plan.outputs.run-tests == 'true'
         uses: ./.github/actions/run-tests
 
       - name: Package & Verify LiveContainer IPA
         id: pkg
         uses: ./.github/actions/package-ipa
         with:
-          expected-tag: ${{ steps.meta.outputs.release_tag }}
+          expected-tag: ${{ needs.plan.outputs.release-tag }}
+
+      - name: Upload Release IPA Artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: Dysprosium-v${{ needs.plan.outputs.version }}_b${{ needs.plan.outputs.build-number }}-arm64
+          path: |
+            ${{ steps.pkg.outputs.ipa-path }}
+            ${{ steps.pkg.outputs.sha256-path }}
+          retention-days: 30
+
+  build-macos:
+    name: Test & Build macOS Catalyst (Xcode 27.2)
+    needs: plan
+    if: needs.plan.outputs.should-release == 'true'
+    runs-on: xcode-27
+    timeout-minutes: 40
+    outputs:
+      mac-zip-name: ${{ steps.macpkg.outputs.mac-zip-name }}
+      mac-zip-sha256: ${{ steps.macpkg.outputs.mac-zip-sha256 }}
+      mac-zip-size: ${{ steps.macpkg.outputs.mac-zip-size }}
+      mac-sdk-version: ${{ steps.macpkg.outputs.mac-sdk-version }}
+      artifact-name: Dysprosium-v${{ needs.plan.outputs.version }}_b${{ needs.plan.outputs.build-number }}-macOS-arm64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
 
       - name: Setup Mac Catalyst Cache
         uses: ./.github/actions/setup-xcode
         with:
           cache-prefix: dysprosium-release-maccatalyst
+          fallback-cache-prefix: dysprosium-ci-maccatalyst
           derived-data-path: DerivedData-MacCatalyst
 
       - name: Run DysprosiumTests Gate (Mac Catalyst)
-        if: github.event_name == 'push' || inputs.run_tests == true
+        if: needs.plan.outputs.run-tests == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -109,71 +252,97 @@ jobs:
         id: macpkg
         uses: ./.github/actions/package-macos-catalyst
         with:
-          expected-tag: ${{ steps.meta.outputs.release_tag }}
+          expected-tag: ${{ needs.plan.outputs.release-tag }}
           derived-data-path: DerivedData-MacCatalyst
-
-      - name: Upload Release IPA Artifact
-        uses: actions/upload-artifact@v6
-        with:
-          name: Dysprosium-v${{ steps.pkg.outputs.version }}_b${{ steps.pkg.outputs.build-number }}-arm64
-          path: |
-            build/Dysprosium-v*.ipa
-            build/Dysprosium-v*.ipa.sha256
-          retention-days: 30
 
       - name: Upload Release macOS Catalyst Artifact
         uses: actions/upload-artifact@v6
         with:
-          name: Dysprosium-v${{ steps.macpkg.outputs.version }}_b${{ steps.macpkg.outputs.build-number }}-macOS-arm64
+          name: Dysprosium-v${{ needs.plan.outputs.version }}_b${{ needs.plan.outputs.build-number }}-macOS-arm64
           path: |
-            build-maccatalyst/Dysprosium-v*-macOS-arm64.zip
-            build-maccatalyst/Dysprosium-v*-macOS-arm64.zip.sha256
+            ${{ steps.macpkg.outputs.mac-zip-path }}
+            ${{ steps.macpkg.outputs.mac-sha256-path }}
           retention-days: 30
 
-      - name: Publish GitHub Release
-        if: github.event_name == 'push' || inputs.publish_release == true
+  publish:
+    name: Publish GitHub Release
+    needs: [plan, build-ios, build-macos]
+    if: needs.plan.outputs.should-release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Download iOS IPA Artifact
+        if: needs.plan.outputs.publish-release == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.build-ios.outputs.artifact-name }}
+          path: dist/ios
+
+      - name: Download macOS Catalyst Artifact
+        if: needs.plan.outputs.publish-release == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.build-macos.outputs.artifact-name }}
+          path: dist/macos
+
+      - name: Verify Downloaded Artifact Checksums
+        if: needs.plan.outputs.publish-release == 'true'
         env:
-          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
-          VERSION: ${{ steps.pkg.outputs.version }}
-          BUILD_NUM: ${{ steps.pkg.outputs.build-number }}
-          IPA_PATH: ${{ steps.pkg.outputs.ipa-path }}
-          SHA_PATH: ${{ steps.pkg.outputs.sha256-path }}
-          IPA_NAME: ${{ steps.pkg.outputs.ipa-name }}
-          IPA_SHA256: ${{ steps.pkg.outputs.ipa-sha256 }}
-          IPA_SIZE: ${{ steps.pkg.outputs.ipa-size }}
-          SDK_VERSION: ${{ steps.pkg.outputs.sdk-version }}
-          MAC_ZIP_PATH: ${{ steps.macpkg.outputs.mac-zip-path }}
-          MAC_SHA_PATH: ${{ steps.macpkg.outputs.mac-sha256-path }}
-          MAC_ZIP_NAME: ${{ steps.macpkg.outputs.mac-zip-name }}
-          MAC_ZIP_SHA256: ${{ steps.macpkg.outputs.mac-zip-sha256 }}
-          MAC_ZIP_SIZE: ${{ steps.macpkg.outputs.mac-zip-size }}
-          MAC_SDK_VERSION: ${{ steps.macpkg.outputs.mac-sdk-version }}
-          XCODE_VERSION: ${{ steps.xcode.outputs.version }}
-          XCODE_BUILD: ${{ steps.xcode.outputs.build }}
+          IPA_NAME: ${{ needs.build-ios.outputs.ipa-name }}
+          MAC_ZIP_NAME: ${{ needs.build-macos.outputs.mac-zip-name }}
+        run: |
+          set -euo pipefail
+          (cd dist/ios && sha256sum -c "${IPA_NAME}.sha256")
+          (cd dist/macos && sha256sum -c "${MAC_ZIP_NAME}.sha256")
+
+      - name: Publish GitHub Release
+        if: needs.plan.outputs.publish-release == 'true'
+        env:
+          RELEASE_TAG: ${{ needs.plan.outputs.release-tag }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          BUILD_NUM: ${{ needs.plan.outputs.build-number }}
+          IPA_PATH: dist/ios/${{ needs.build-ios.outputs.ipa-name }}
+          SHA_PATH: dist/ios/${{ needs.build-ios.outputs.ipa-name }}.sha256
+          IPA_NAME: ${{ needs.build-ios.outputs.ipa-name }}
+          IPA_SHA256: ${{ needs.build-ios.outputs.ipa-sha256 }}
+          IPA_SIZE: ${{ needs.build-ios.outputs.ipa-size }}
+          SDK_VERSION: ${{ needs.build-ios.outputs.sdk-version }}
+          MAC_ZIP_PATH: dist/macos/${{ needs.build-macos.outputs.mac-zip-name }}
+          MAC_SHA_PATH: dist/macos/${{ needs.build-macos.outputs.mac-zip-name }}.sha256
+          MAC_ZIP_NAME: ${{ needs.build-macos.outputs.mac-zip-name }}
+          MAC_ZIP_SHA256: ${{ needs.build-macos.outputs.mac-zip-sha256 }}
+          MAC_ZIP_SIZE: ${{ needs.build-macos.outputs.mac-zip-size }}
+          MAC_SDK_VERSION: ${{ needs.build-macos.outputs.mac-sdk-version }}
+          XCODE_VERSION: ${{ needs.build-ios.outputs.xcode-version }}
+          XCODE_BUILD: ${{ needs.build-ios.outputs.xcode-build }}
           SOURCE_SHA: ${{ github.sha }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           RUN_NUMBER: ${{ github.run_number }}
           EXTRA_NOTES: ${{ inputs.release_notes }}
-          PRERELEASE: ${{ inputs.prerelease }}
+          PRERELEASE: ${{ needs.plan.outputs.prerelease }}
+          ALLOW_OVERWRITE: ${{ needs.plan.outputs.allow-overwrite }}
         run: bash scripts/publish_github_release.sh
 
       - name: Write Release Summary
-        if: always() && steps.pkg.outcome == 'success' && steps.macpkg.outcome == 'success'
+        if: always()
         env:
-          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
-          VERSION: ${{ steps.pkg.outputs.version }}
-          BUILD_NUM: ${{ steps.pkg.outputs.build-number }}
-          IPA_NAME: ${{ steps.pkg.outputs.ipa-name }}
-          IPA_SIZE: ${{ steps.pkg.outputs.ipa-size }}
-          IPA_SHA256: ${{ steps.pkg.outputs.ipa-sha256 }}
-          SDK_VERSION: ${{ steps.pkg.outputs.sdk-version }}
-          MAC_ZIP_NAME: ${{ steps.macpkg.outputs.mac-zip-name }}
-          MAC_ZIP_SIZE: ${{ steps.macpkg.outputs.mac-zip-size }}
-          MAC_ZIP_SHA256: ${{ steps.macpkg.outputs.mac-zip-sha256 }}
-          MAC_SDK_VERSION: ${{ steps.macpkg.outputs.mac-sdk-version }}
-          XCODE_VERSION: ${{ steps.xcode.outputs.version }}
-          XCODE_BUILD: ${{ steps.xcode.outputs.build }}
-          PUBLISHED: ${{ github.event_name == 'push' || inputs.publish_release == true }}
+          RELEASE_TAG: ${{ needs.plan.outputs.release-tag }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          BUILD_NUM: ${{ needs.plan.outputs.build-number }}
+          IPA_NAME: ${{ needs.build-ios.outputs.ipa-name }}
+          IPA_SIZE: ${{ needs.build-ios.outputs.ipa-size }}
+          IPA_SHA256: ${{ needs.build-ios.outputs.ipa-sha256 }}
+          SDK_VERSION: ${{ needs.build-ios.outputs.sdk-version }}
+          MAC_ZIP_NAME: ${{ needs.build-macos.outputs.mac-zip-name }}
+          MAC_ZIP_SIZE: ${{ needs.build-macos.outputs.mac-zip-size }}
+          MAC_ZIP_SHA256: ${{ needs.build-macos.outputs.mac-zip-sha256 }}
+          MAC_SDK_VERSION: ${{ needs.build-macos.outputs.mac-sdk-version }}
+          XCODE_VERSION: ${{ needs.build-ios.outputs.xcode-version }}
+          XCODE_BUILD: ${{ needs.build-ios.outputs.xcode-build }}
+          PUBLISHED: ${{ needs.plan.outputs.publish-release }}
         run: |
           cat <<EOF >> "$GITHUB_STEP_SUMMARY"
           ## Release · Dysprosium v${VERSION} (build ${BUILD_NUM})

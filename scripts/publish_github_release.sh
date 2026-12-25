@@ -35,6 +35,7 @@ MAC_SDK_VERSION="${MAC_SDK_VERSION:-$SDK_VERSION}"
 
 EXTRA_NOTES="${EXTRA_NOTES:-}"
 PRERELEASE="${PRERELEASE:-false}"
+ALLOW_OVERWRITE="${ALLOW_OVERWRITE:-false}"
 
 HAS_MAC_BUNDLE=false
 if [ -n "$MAC_ZIP_PATH" ] && [ -n "$MAC_SHA_PATH" ] && [ -n "$MAC_ZIP_NAME" ] && [ -n "$MAC_ZIP_SHA256" ]; then
@@ -115,6 +116,10 @@ if [ "$HAS_MAC_BUNDLE" = true ]; then
 fi
 
 if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+  if [ "$ALLOW_OVERWRITE" != "true" ]; then
+    echo "Error: GitHub Release '${RELEASE_TAG}' already exists and ALLOW_OVERWRITE is not enabled." >&2
+    exit 1
+  fi
   gh release edit "$RELEASE_TAG" \
     --title "Dysprosium v${VERSION} (build ${BUILD_NUM})" \
     --notes-file "$notes_file"
