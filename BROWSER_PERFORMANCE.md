@@ -12,8 +12,9 @@ A feed can reuse existing cards, append several subtrees, load images and update
 | Shadow DOM removal rules | Queue the component whose shadow tree changed. Previously, a mutation in one component caused selector queries in all tracked roots. |
 | [Dark Reader integration](Dysprosium/Core/ControlPlane/DarkReaderEngine.swift) | Pause the app's gradient, logo and header refinement while scrolling. A newer configuration cancels outstanding refinement. The bundled Dark Reader engine retains its own observers. |
 | [Native WebKit host](Dysprosium/Views/Browser/NativeWebKitHost.swift) | Keep viewport insets synchronized with the gesture. Coalesce pending address bar progress updates before publishing to SwiftUI. Mac Catalyst disables this collapsing bar. |
+| [Mac titlebar](Dysprosium/Views/MacDesktopWorkspaceView.swift) | Resolve the active tab and profile once per layout. Create overflow tabs lazily, bring the active tab into view and cache the scroll container while it remains attached. |
 
-The JavaScript scheduling budget is cooperative. Individual selector queries, layout calculations and writes can exceed it. A time slice is not a frame-rate guarantee. WebKit's native network rules, site-specific exclusions and privacy settings remain in force.
+The JavaScript scheduling budget is cooperative. Individual selector queries, layout calculations and writes can exceed it. The initial, finite scan uses timer continuations because WebKit can withhold animation frames until a view is attached. Subsequent mutation batches wait for visibility and a pause in scrolling. WebKit's native network rules, site-specific exclusions and privacy settings remain in force.
 
 [ScrollingFeedTests](DysprosiumTests/ScrollingFeedTests.swift) runs an offline feed in a visible WKWebView. It adds 96 cards in batches, reuses an existing card and changes one of 12 shadow trees. It checks that sponsored content is hidden, 64 regular stories stay visible, and the relevant card selectors do not re-query the entire document or unrelated components. These assertions measure work and correctness. They do not measure touch-to-display latency or real-site frame rates.
 

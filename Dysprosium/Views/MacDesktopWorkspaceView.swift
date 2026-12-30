@@ -125,15 +125,6 @@ struct MacDesktopWorkspaceView: View {
         browserStore.activeSession
     }
 
-    private var scopedTabs: [CleanroomWebKitSession] {
-        if activeSession.isPrivate {
-            return browserStore.privateTabs
-        }
-        let targetProfileID = activeSession.profileID ?? browserStore.activeProfileID
-        let matching = browserStore.tabs(forProfileID: targetProfileID)
-        return matching.isEmpty ? browserStore.tabs : matching
-    }
-
     private var effectiveInterfaceStyle: UIUserInterfaceStyle {
         appearanceStore.userInterfaceStyle
     }
@@ -331,7 +322,7 @@ final class MacTitlebarHostModel {
     @ObservationIgnored var onOpenTabOverview: () -> Void
     @ObservationIgnored var onNewProfile: () -> Void
     @ObservationIgnored var onManageProfiles: () -> Void
-    @ObservationIgnored var onDesiredTabStripWidthChanged: ((CGFloat) -> Void)?
+    @ObservationIgnored var onStripLayoutChanged: ((CGFloat, Bool) -> Void)?
 
     init(
         browserStore: CleanroomBrowserStore,
@@ -396,20 +387,13 @@ struct MacTitlebarTabStripContent: View {
         browserStore.activeSession
     }
 
-    private var scopedTabs: [CleanroomWebKitSession] {
-        if activeSession.isPrivate {
-            return browserStore.privateTabs
-        }
-        let targetProfileID = activeSession.profileID ?? browserStore.activeProfileID
-        let matching = browserStore.tabs(forProfileID: targetProfileID)
+    private func scopedTabs(for active: CleanroomWebKitSession) -> [CleanroomWebKitSession] {
+        if active.isPrivate { return browserStore.privateTabs }
+        let matching = browserStore.tabs(forProfileID: active.profileID ?? browserStore.activeProfileID)
         return matching.isEmpty ? browserStore.tabs : matching
     }
 
-    private var showsLeadingScopePill: Bool {
-        activeSession.isPrivate || browserStore.isMultiProfileEnabled
-    }
-
-    private struct StripGeometry {
+    private struct StripGeometry: Equatable {
         let tabWidth: CGFloat
         let tabsTotalWidth: CGFloat
         let visibleTabsWidth: CGFloat
@@ -417,8 +401,8 @@ struct MacTitlebarTabStripContent: View {
         let desiredStripWidth: CGFloat
     }
 
-    private var stripGeometry: StripGeometry {
-        let count = max(1, scopedTabs.count)
+    private func stripGeometry(tabCount: Int, showsLeadingScopePill: Bool) -> StripGeometry {
+        let count = max(1, tabCount)
         let leadingReserve: CGFloat = showsLeadingScopePill
             ? (measuredLeadingPillWidth > 10 ? measuredLeadingPillWidth + 6 : 86)
             : 0
@@ -446,14 +430,13 @@ struct MacTitlebarTabStripContent: View {
         in currentTabs: [CleanroomWebKitSession],
         stride: CGFloat
     ) -> (minX: CGFloat, maxX: CGFloat) {
-        let matchingIndices = currentTabs.indices.filter { currentTabs[$0].isPinned == tab.isPinned }
-        let minIdx = matchingIndices.first ?? 0
-        let maxIdx = matchingIndices.last ?? max(0, currentTabs.count - 1)
+        let pinned = tab.isPinned
+        let minIdx = currentTabs.firstIndex { $0.isPinned == pinned } ?? 0
+        let maxIdx = currentTabs.lastIndex { $0.isPinned == pinned } ?? max(0, currentTabs.count - 1)
         return (CGFloat(minIdx) * stride, CGFloat(maxIdx) * stride)
     }
 
-    private func activeDragOffset(for tabID: UUID, tabWidth: CGFloat) -> CGFloat {
-        let currentTabs = scopedTabs
+    private func activeDragOffset(for tabID: UUID, in currentTabs: [CleanroomWebKitSession], tabWidth: CGFloat) -> CGFloat {
         guard effectiveDraggingTabID == tabID,
               let currentIndex = currentTabs.firstIndex(where: { $0.id == tabID }) else {
             return 0
@@ -465,7 +448,7 @@ struct MacTitlebarTabStripContent: View {
     }
 
     private func handleTabDragChanged(tabID: UUID, value: DragGesture.Value, tabWidth: CGFloat) {
-        let currentTabs = scopedTabs
+        let currentTabs = scopedTabs(for: activeSession)
         guard currentTabs.count > 1,
               let currentIndex = currentTabs.firstIndex(where: { $0.id == tabID }) else {
             return
@@ -527,84 +510,86 @@ struct MacTitlebarTabStripContent: View {
     }
 
     @ViewBuilder
-    private func tabPillsRow(tabWidth: CGFloat) -> some View {
-        let tabs = scopedTabs
+    private func tabPills(_ tabs: [CleanroomWebKitSession], activeID: UUID, tabWidth: CGFloat) -> some View {
         let tabCount = tabs.count
         let unpinnedCount = tabs.reduce(0) { $0 + ($1.isPinned ? 0 : 1) }
-        HStack(spacing: tabSpacing) {
-            ForEach(tabs) { tab in
-                let isDragging = (effectiveDraggingTabID == tab.id)
-                MacDesktopTabPill(
-                    tab: tab,
-                    pillWidth: tabWidth,
-                    isSelected: model.activeWorkspaceTab == .browser && tab.id == activeSession.id,
-                    isActiveTab: tab.id == activeSession.id,
-                    tabCount: tabCount,
-                    canCloseOthers: unpinnedCount > (tab.isPinned ? 0 : 1),
-                    accent: tab.isPrivate ? tokens.privateAccent : tokens.accent,
-                    onSelect: {
+        ForEach(tabs) { tab in
+            let isDragging = (effectiveDraggingTabID == tab.id)
+            MacDesktopTabPill(
+                tab: tab,
+                pillWidth: tabWidth,
+                isSelected: model.activeWorkspaceTab == .browser && tab.id == activeID,
+                isActiveTab: tab.id == activeID,
+                tabCount: tabCount,
+                canCloseOthers: unpinnedCount > (tab.isPinned ? 0 : 1),
+                accent: tab.isPrivate ? tokens.privateAccent : tokens.accent,
+                onSelect: {
+                    if browserStore.activeTabID != tab.id {
                         browserStore.switchToTab(id: tab.id)
-                        model.onSelectWorkspaceTab(.browser)
-                    },
-                    onClose: {
-                        browserStore.closeTab(id: tab.id)
-                    },
-                    onNewTab: {
-                        browserStore.openNewTab(isPrivate: activeSession.isPrivate, activate: true)
-                        model.onSelectWorkspaceTab(.browser)
-                    },
-                    onDuplicate: {
-                        browserStore.duplicateTab(id: tab.id)
-                        model.onSelectWorkspaceTab(.browser)
-                    },
-                    onTogglePin: {
-                        browserStore.setTabPinned(id: tab.id, pinned: !tab.isPinned)
-                    },
-                    onSleep: {
-                        browserStore.hibernateTab(id: tab.id)
-                    },
-                    onWake: {
-                        browserStore.wakeTab(id: tab.id, activate: false)
-                    },
-                    onCloseOthers: {
-                        browserStore.closeOtherTabs(keeping: tab.id)
                     }
-                )
-                .scaleEffect(isDragging ? 1.03 : 1.0)
-                .shadow(
-                    color: isDragging ? Color.black.opacity(0.18) : .clear,
-                    radius: isDragging ? 6 : 0,
-                    y: isDragging ? 2 : 0
-                )
-                .offset(x: isDragging ? activeDragOffset(for: tab.id, tabWidth: tabWidth) : 0)
-                .zIndex(isDragging ? 20 : 0)
-                .highPriorityGesture(
-                    DragGesture(minimumDistance: 5, coordinateSpace: .named("macTabStrip"))
-                        .updating($activeDragGestureTabID) { _, state, _ in
-                            state = tab.id
-                        }
-                        .onChanged { value in
-                            handleTabDragChanged(tabID: tab.id, value: value, tabWidth: tabWidth)
-                        }
-                        .onEnded { _ in
-                            resetTabDragState(animated: true)
-                        },
-                    isEnabled: scopedTabs.count > 1
-                )
-                .id(tab.id)
-            }
+                    model.onSelectWorkspaceTab(.browser)
+                },
+                onClose: {
+                    browserStore.closeTab(id: tab.id)
+                },
+                onNewTab: {
+                    browserStore.openNewTab(isPrivate: activeSession.isPrivate, activate: true)
+                    model.onSelectWorkspaceTab(.browser)
+                },
+                onDuplicate: {
+                    browserStore.duplicateTab(id: tab.id)
+                    model.onSelectWorkspaceTab(.browser)
+                },
+                onTogglePin: {
+                    browserStore.setTabPinned(id: tab.id, pinned: !tab.isPinned)
+                },
+                onSleep: {
+                    browserStore.hibernateTab(id: tab.id)
+                },
+                onWake: {
+                    browserStore.wakeTab(id: tab.id, activate: false)
+                },
+                onCloseOthers: {
+                    browserStore.closeOtherTabs(keeping: tab.id)
+                }
+            )
+            .scaleEffect(isDragging ? 1.03 : 1.0)
+            .shadow(
+                color: isDragging ? Color.black.opacity(0.18) : .clear,
+                radius: isDragging ? 6 : 0,
+                y: isDragging ? 2 : 0
+            )
+            .offset(x: isDragging ? activeDragOffset(for: tab.id, in: tabs, tabWidth: tabWidth) : 0)
+            .zIndex(isDragging ? 20 : 0)
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 5, coordinateSpace: .named("macTabStrip"))
+                    .updating($activeDragGestureTabID) { _, state, _ in
+                        state = tab.id
+                    }
+                    .onChanged { value in
+                        handleTabDragChanged(tabID: tab.id, value: value, tabWidth: tabWidth)
+                    }
+                    .onEnded { _ in
+                        resetTabDragState(animated: true)
+                    },
+                isEnabled: tabCount > 1
+            )
+            .id(tab.id)
         }
-        .coordinateSpace(name: "macTabStrip")
-        .padding(.vertical, 2)
-        .fixedSize(horizontal: true, vertical: true)
     }
 
     var body: some View {
-        let geom = stripGeometry
+        // Filter the profile and look up the active tab once per layout, never once per pill.
+        let active = activeSession
+        let tabs = scopedTabs(for: active)
+        let geom = stripGeometry(
+            tabCount: tabs.count,
+            showsLeadingScopePill: active.isPrivate || browserStore.isMultiProfileEnabled
+        )
 
         HStack(spacing: 6) {
             // Optional Private or multi-Profile scope pill.
-            if activeSession.isPrivate {
+            if active.isPrivate {
                 Button {
                     if let firstRegular = browserStore.tabs(forProfileID: browserStore.activeProfileID).first {
                         browserStore.switchToTab(id: firstRegular.id)
@@ -666,21 +651,30 @@ struct MacTitlebarTabStripContent: View {
             if geom.needsScroll {
                 ScrollViewReader { scrollProxy in
                     ScrollView(.horizontal, showsIndicators: false) {
-                        tabPillsRow(tabWidth: geom.tabWidth)
+                        LazyHStack(spacing: tabSpacing) {
+                            tabPills(tabs, activeID: active.id, tabWidth: geom.tabWidth)
+                        }
+                        .coordinateSpace(name: "macTabStrip")
+                        .padding(.vertical, 2)
+                        .frame(width: geom.tabsTotalWidth, alignment: .leading)
                     }
                     .scrollDisabled(effectiveDraggingTabID != nil)
                     .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
                     .frame(width: geom.visibleTabsWidth, height: 30, alignment: .leading)
-                    .onChange(of: activeSession.id) { _, newID in
+                    .onChange(of: active.id, initial: true) { oldID, newID in
                         guard effectiveDraggingTabID == nil else { return }
-                        withAnimation(.easeOut(duration: 0.18)) {
+                        withAnimation(oldID == newID ? nil : .easeOut(duration: 0.18)) {
                             scrollProxy.scrollTo(newID, anchor: .center)
                         }
                     }
                 }
             } else {
-                tabPillsRow(tabWidth: geom.tabWidth)
-                    .frame(width: geom.visibleTabsWidth, height: 30, alignment: .leading)
+                HStack(spacing: tabSpacing) {
+                    tabPills(tabs, activeID: active.id, tabWidth: geom.tabWidth)
+                }
+                .coordinateSpace(name: "macTabStrip")
+                .padding(.vertical, 2)
+                .frame(width: geom.visibleTabsWidth, height: 30, alignment: .leading)
             }
 
             // Always-accessible `+` button pinned immediately after the tab strip.
@@ -705,15 +699,11 @@ struct MacTitlebarTabStripContent: View {
         .environment(\.dysprosiumTokens, tokens)
         .environment(\.locale, model.locale)
         .preferredColorScheme(model.colorScheme)
-        .onAppear {
-            model.onDesiredTabStripWidthChanged?(geom.desiredStripWidth)
+        .onChange(of: geom, initial: true) { _, layout in
+            model.onStripLayoutChanged?(layout.desiredStripWidth, layout.needsScroll)
         }
-        .onChange(of: geom.desiredStripWidth) { _, newWidth in
-            model.onDesiredTabStripWidthChanged?(newWidth)
-        }
-        .onChange(of: scopedTabs.map(\.id)) { _, validIDs in
-            let validSet = Set(validIDs)
-            if validIDs.count <= 1 || (draggingTabID.map { !validSet.contains($0) } ?? false) {
+        .onChange(of: tabs.map(\.id)) { _, validIDs in
+            if validIDs.count <= 1 || (draggingTabID.map { !validIDs.contains($0) } ?? false) {
                 resetTabDragState(animated: false)
             }
         }
@@ -901,6 +891,14 @@ struct MacTitlebarTabStripBridge: UIViewRepresentable {
     final class ToolbarTabStripHostView: UIView {
         let hostingController: UIHostingController<AnyView>
         private var dynamicWidthConstraint: NSLayoutConstraint?
+        private weak var overflowScrollView: UIScrollView?
+        var hasOverflow = false {
+            didSet {
+                guard oldValue != hasOverflow else { return }
+                overflowScrollView = nil
+                setNeedsLayout()
+            }
+        }
 
         init(rootView: AnyView, initialWidth: CGFloat) {
             let hc = UIHostingController(rootView: rootView)
@@ -942,18 +940,23 @@ struct MacTitlebarTabStripBridge: UIViewRepresentable {
 
         override func layoutSubviews() {
             super.layoutSubviews()
-            Self.disableMousePanOnScrollViews(in: hostingController.view)
+            guard hasOverflow else { return }
+            // The strip has exactly one scroll container, and only when the tabs overflow.
+            // SwiftUI may replace it when toggling between the two layouts.
+            if overflowScrollView?.isDescendant(of: hostingController.view) != true {
+                overflowScrollView = Self.findScrollView(in: hostingController.view)
+            }
+            if let pan = overflowScrollView?.panGestureRecognizer, pan.isEnabled {
+                pan.isEnabled = false
+            }
         }
 
-        private static func disableMousePanOnScrollViews(in view: UIView) {
-            if let scrollView = view as? UIScrollView {
-                if scrollView.panGestureRecognizer.isEnabled {
-                    scrollView.panGestureRecognizer.isEnabled = false
-                }
+        private static func findScrollView(in view: UIView) -> UIScrollView? {
+            if let scroll = view as? UIScrollView { return scroll }
+            for child in view.subviews {
+                if let scroll = findScrollView(in: child) { return scroll }
             }
-            for sub in view.subviews {
-                disableMousePanOnScrollViews(in: sub)
-            }
+            return nil
         }
 
         func updateTargetWidth(_ width: CGFloat) {
@@ -1056,10 +1059,11 @@ struct MacTitlebarTabStripBridge: UIViewRepresentable {
                 onNewProfile: onNewProfile,
                 onManageProfiles: onManageProfiles
             )
-            created.onDesiredTabStripWidthChanged = { [weak self] desiredWidth in
+            created.onStripLayoutChanged = { [weak self] desiredWidth, needsScroll in
                 guard let self else { return }
                 self.lastDesiredStripWidth = desiredWidth
                 let clamped = min(desiredWidth, self.hostModel?.maxTabStripWidth ?? desiredWidth)
+                self.tabStripHostView?.hasOverflow = needsScroll
                 self.tabStripHostView?.updateTargetWidth(clamped)
             }
             self.hostModel = created
@@ -1083,12 +1087,6 @@ struct MacTitlebarTabStripBridge: UIViewRepresentable {
 
             let maxStrip = MacTitlebarHostModel.maxStripWidth(forWindowWidth: windowWidth)
             hostModel.maxTabStripWidth = maxStrip
-            hostModel.onDesiredTabStripWidthChanged = { [weak self] desiredWidth in
-                guard let self else { return }
-                self.lastDesiredStripWidth = desiredWidth
-                let clamped = min(desiredWidth, self.hostModel?.maxTabStripWidth ?? desiredWidth)
-                self.tabStripHostView?.updateTargetWidth(clamped)
-            }
             self.hostModel = hostModel
 
             let stripHost = tabStripHostView ?? ToolbarTabStripHostView(
