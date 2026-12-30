@@ -18,6 +18,16 @@ The JavaScript scheduling budget is cooperative. Individual selector queries, la
 
 [ScrollingFeedTests](DysprosiumTests/ScrollingFeedTests.swift) runs an offline feed in a visible WKWebView. It adds 96 cards in batches, reuses an existing card and changes one of 12 shadow trees. It checks that sponsored content is hidden, 64 regular stories stay visible, and the relevant card selectors do not re-query the entire document or unrelated components. These assertions measure work and correctness. They do not measure touch-to-display latency or real-site frame rates.
 
+A [paired WebKit run](https://github.com/benjipeng/dysprosium/actions/runs/52806540467) compared the same offline fixture on revisions `979b9b2` and `76abc8d`. The tracked document queries fell from nine to zero. The baseline queried at least one unrelated shadow tree and the candidate queried none. Both retained the same 64 stories. The headless runner used the same timer in place of animation frames on both revisions, so its elapsed times cannot establish scrolling smoothness.
+
+## Tab dragging and link handling
+
+[MacTabDrag](Dysprosium/Views/MacDesktopWorkspaceView.swift) measures translation from the original slot. The nearest eligible slot determines both the new order and the offset under the pointer. The first and last slots remain reachable when there are only two tabs. A fast drag can cross multiple slots in a single update. The browser store enforces profile, private-browsing and pin boundaries.
+
+[WebKit navigation](Dysprosium/Core/ControlPlane/CleanroomWebKitSession.swift) opens a Command-click or middle-click on an HTTP(S) link in the background. Holding Shift selects the new tab. A context menu needs the target before navigation begins. The [isolated resolver](Dysprosium/Core/ControlPlane/BrowserInjectedScripts+LinkTargets.swift) follows the event path through open shadow trees, distinguishes separate elements pointing to the same URL and recognizes linked images, SVG links and image-map areas. WebKit's own link takes precedence. If WebKit requests a menu without a URL, the fallback accepts only a recent, unchanged target from a genuine press in the main frame. A script-only button may have no address until the site runs its click handler.
+
+The [drag tests](DysprosiumTests/CustomSaveFolderAndTabsTests.swift) exercise the model at the widest and narrowest supported tab widths. [WebLinkInteractionTests](DysprosiumTests/WebLinkInteractionTests.swift) checks link recognition in WebKit, isolation from page scripts and background tab selection. Physical pointer delivery and the appearance of a system menu need separate UI checks.
+
 ## Files and display
 
 [LibraryVaultView.openEntry](Dysprosium/Views/LibraryVaultView.swift) routes PDFs to the browser, playable media to AVKit and other files to Quick Look. [CleanroomWebKitSession](Dysprosium/Core/ControlPlane/CleanroomWebKitSession.swift) keeps existing referring pages available for Back while a local PDF opens without allocating a blank web view. Tab previews are generated on demand and reused for the same document, page and appearance.
@@ -27,8 +37,6 @@ The JavaScript scheduling budget is cooperative. Individual selector queries, la
 ## Remaining risks
 
 **External files.** [CleanroomBrowserStore.openLocalPDFTab](Dysprosium/Core/ControlPlane/CleanroomBrowserStore.swift) calls `copyItem` on the main actor for external files outside the vault. A local APFS copy gives little information about iCloud or another provider. Any asynchronous handoff must retain security-scoped access until the read completes and clean up only the owned temporary copy. Also check reload of an external preview. `reloadCurrentContent()` passes the existing temporary path back to `openLocalPDF`, whose dismissal schedules removal of that path before parsing finishes.
-
-**Folding and rotation.** [NativePDFHostController.apply](Dysprosium/Views/Browser/NativePDFTabView.swift) changes the layout and jumps to the current page immediately. The host may still have the previous screen's bounds. [PDFDuoLayoutConfiguration](Dysprosium/Core/ControlPlane/PDFTabDocument.swift) can correctly select two pages while the reader loses its place. A regression check should compare the visible page before and after layout settles on a cover, a middle spread and the last page. A newer user navigation must take precedence.
 
 **Video previews.** The file row and inspector both call `VideoThumbnailCache.loadOrGenerate`. The cache holds finished results by path. Two outstanding requests can decode the same file, and replacing a file at the same path can leave a stale result. Rapid selection changes also deserve attention because detached inspection tasks can finish after their view task is cancelled. Check the visible filename and metadata together.
 

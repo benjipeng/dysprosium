@@ -628,14 +628,12 @@ public final class CleanroomContentBlocker {
         forMainFrameOnly: true,
         in: .defaultClient
     )
-    #if targetEnvironment(macCatalyst)
-    private static let macContextMenuHoverProbeScript = WKUserScript(
-        source: BrowserInjectedScripts.macContextMenuHoverProbe,
+    private static let contextMenuTargetProbeScript = WKUserScript(
+        source: BrowserInjectedScripts.contextMenuTargetProbe,
         injectionTime: .atDocumentStart,
-        forMainFrameOnly: false,
+        forMainFrameOnly: true,
         in: .defaultClient
     )
-    #endif
 
     private func loadCompiledChunkDigests() -> [String: String] {
         let verKey = Self.compiledCompilerVersionKey + stateDefaultsNamespace
@@ -3237,9 +3235,7 @@ public final class CleanroomContentBlocker {
         controller.addUserScript(Self.allFramesStreamInterceptorScript)
         controller.addUserScript(Self.topFrameMediaDOMScannerScript)
         controller.addUserScript(Self.passwordManagerProbeScript)
-        #if targetEnvironment(macCatalyst)
-        controller.addUserScript(Self.macContextMenuHoverProbeScript)
-        #endif
+        controller.addUserScript(Self.contextMenuTargetProbeScript)
 
         let installState = computeScriptInstallState(
             effectiveShield: effectiveShield,

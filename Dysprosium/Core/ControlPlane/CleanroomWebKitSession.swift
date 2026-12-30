@@ -3930,15 +3930,29 @@ extension CleanroomWebKitSession: WKNavigationDelegate, WKUIDelegate, WKDownload
         webView.evaluateJavaScript(js, in: frame, in: .defaultClient, completionHandler: nil)
     }
 
+    /// Ordinary links and target="_blank" links must use the same tab-selection policy.
+    enum ModifiedLinkDestination {
+        case background, foreground
+
+        init?(type: WKNavigationType, modifiers: UIKeyModifierFlags, buttons: UIEvent.ButtonMask) {
+            guard type == .linkActivated,
+                  modifiers.contains(.command) || buttons.contains(.button(3)) else { return nil }
+            self = modifiers.contains(.shift) ? .foreground : .background
+        }
+
+        @MainActor
+        init?(_ action: WKNavigationAction) {
+            self.init(type: action.navigationType, modifiers: action.modifierFlags, buttons: action.buttonNumber)
+        }
+    }
+
     private func openPermittedPopupTab(
         configuration: WKWebViewConfiguration,
         targetURL: URL,
-        navigationAction: WKNavigationAction,
-        isCommandOrMiddleClick: Bool
+        destination: ModifiedLinkDestination?
     ) -> WKWebView? {
-        if isCommandOrMiddleClick, let onOpenLinkInTab {
-            let activateNewTab = navigationAction.modifierFlags.contains(.shift)
-            onOpenLinkInTab(targetURL, isPrivate, activateNewTab)
+        if let destination, let onOpenLinkInTab {
+            onOpenLinkInTab(targetURL, isPrivate, destination == .foreground)
             return nil
         }
         if let childWebView = onCreateChildWebViewTab?(configuration, targetURL) {
@@ -3978,8 +3992,8 @@ extension CleanroomWebKitSession: WKNavigationDelegate, WKUIDelegate, WKDownload
             let isSameSite = Self.sharesBaseDomain(targetURL, with: sourceURL)
             let isThirdParty = !isSameSite
             let isKnownAuth = Self.isTrustedAuthPopupHost(targetURL.host())
-            let isCommandOrMiddleClick = navigationAction.navigationType == .linkActivated
-                && (navigationAction.modifierFlags.contains(.command) || navigationAction.buttonNumber.contains(.button(3)))
+            let destination = ModifiedLinkDestination(navigationAction)
+            let isCommandOrMiddleClick = destination != nil
 
             if effectiveShield {
                 // Layer 1: Explicit `$popup` rule evaluation runs FIRST (before `isExplicitGesture` & `isSameSite`).
@@ -4000,8 +4014,7 @@ extension CleanroomWebKitSession: WKNavigationDelegate, WKUIDelegate, WKDownload
                     return openPermittedPopupTab(
                         configuration: configuration,
                         targetURL: targetURL,
-                        navigationAction: navigationAction,
-                        isCommandOrMiddleClick: isCommandOrMiddleClick
+                        destination: destination
                     )
                 }
 
@@ -4064,8 +4077,7 @@ extension CleanroomWebKitSession: WKNavigationDelegate, WKUIDelegate, WKDownload
                 return openPermittedPopupTab(
                     configuration: configuration,
                     targetURL: targetURL,
-                    navigationAction: navigationAction,
-                    isCommandOrMiddleClick: isCommandOrMiddleClick
+                    destination: destination
                 )
             }
 
@@ -4356,17 +4368,12 @@ extension CleanroomWebKitSession: WKNavigationDelegate, WKUIDelegate, WKDownload
             return
         }
 
-        if navigationAction.navigationType == .linkActivated,
-           ["http", "https"].contains(scheme),
+        if ["http", "https"].contains(scheme),
+           let destination = ModifiedLinkDestination(navigationAction),
            let onOpenLinkInTab {
-            let isCommandClick = navigationAction.modifierFlags.contains(.command)
-            let isMiddleClick = navigationAction.buttonNumber.contains(.button(3))
-            if isCommandClick || isMiddleClick {
-                let activateNewTab = navigationAction.modifierFlags.contains(.shift)
-                onOpenLinkInTab(url, isPrivate, activateNewTab)
-                decisionHandler(.cancel, preferences)
-                return
-            }
+            onOpenLinkInTab(url, isPrivate, destination == .foreground)
+            decisionHandler(.cancel, preferences)
+            return
         }
 
         if navigationAction.targetFrame?.isMainFrame == true,
@@ -4845,22 +4852,32 @@ extension CleanroomWebKitSession: WKNavigationDelegate, WKUIDelegate, WKDownload
         contextMenuConfigurationForElement elementInfo: WKContextMenuElementInfo,
         completionHandler: @escaping @MainActor (UIContextMenuConfiguration?) -> Void
     ) {
-        // When there is no HTTP(S) link, return `nil` so WebKit presents its native image/text menu intact.
-        let linkURL = Self.validatedHTTPURL(elementInfo.linkURL)
-        guard let linkURL else {
-            completionHandler(nil)
+        if let link = elementInfo.linkURL {
+            // Never substitute a cached HTTP link for an explicit non-web action.
+            completionHandler(makeLinkContextMenuConfiguration(
+                linkURL: link, imageURL: nil, includeSuggestedActions: true
+            ))
             return
         }
-        let config = makeLinkContextMenuConfiguration(
-            linkURL: linkURL,
-            imageURL: nil,
-            includeSuggestedActions: true
-        )
-        completionHandler(config)
+
+        // Some linked descendants reach the delegate without a WebKit link URL.
+        // Resolve only the current press, with no simulated click or navigation.
+        webView.evaluateJavaScript(
+            "window.__dysprosiumTakePressedLink?.() || ''", in: nil, in: .defaultClient
+        ) { [weak self, weak webView] result in
+            guard let self, let webView, self.backingWebView === webView,
+                  case .success(let value) = result, let raw = value as? String, !raw.isEmpty else {
+                completionHandler(nil)
+                return
+            }
+            completionHandler(self.makeLinkContextMenuConfiguration(
+                linkURL: URL(string: raw), imageURL: nil, includeSuggestedActions: true
+            ))
+        }
     }
 
     private static func validatedHTTPURL(_ url: URL?) -> URL? {
-        guard let url,
+        guard let url, url.host()?.isEmpty == false,
               let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https" else {
             return nil
