@@ -1,6 +1,6 @@
 # Dysprosium Architecture
 
-**Dysprosium (`Dy`, Z = 66)** is a high-concurrency file and adaptive media stream downloader engineered specifically for **LiveContainer** on **iOS 27.2 SDK** with native **iPhone Duo** posture adaptation and **Liquid Glass** optical materiality.
+**Dysprosium** shares one Swift application target across iPhone, iPad and Mac. The iOS and iPadOS release is an unsigned IPA for LiveContainer. The Mac release is a sandboxed Mac Catalyst app. Each platform has its own workspace layout.
 
 ---
 
@@ -8,7 +8,7 @@
 
 Single-threaded Python downloaders execute `yt-dlp` end-to-end inside a single CPython thread—forcing extractor resolution, single-socket HTTP reads, HLS segment loops, and `Popen`-monkey-patched FFmpeg muxing through one serialized Global Interpreter Lock (GIL) context with `--no-continue`.
 
-Dysprosium splits execution into three isolated planes inside LiveContainer's single host process:
+The three execution planes run in a single process on both platforms.
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────────┐
@@ -42,7 +42,7 @@ Dysprosium splits execution into three isolated planes inside LiveContainer's si
 
 ## 2. LiveContainer Host Runtime Contract
 
-Dysprosium targets **LiveContainer** exclusively, eliminating App Store privacy manifests, `ShareExtension` targets, `BGContinuedProcessingTask` (rejected by `runningboardd` because guest identifiers are absent from `LiveContainer.app/Info.plist`), and IPA self-patching bloat.
+These runtime rules apply when the iOS or iPadOS app runs inside LiveContainer. The Mac Catalyst app uses its own sandbox and the user's Downloads folder. The simulator runs an iOS test host and cannot reproduce LiveContainer patching or device memory limits.
 
 Five runtime invariants govern all native and C-ABI code:
 
@@ -54,7 +54,23 @@ Five runtime invariants govern all native and C-ABI code:
 
 ---
 
-## 3. Native iOS 27.2 SDK, iPhone Duo Adaptation & Lanthanide Design Tokens
+## 3. Interactive data paths
+
+The app shares one Swift target. The following files separate responsibilities within that target. See the [browser performance review](BROWSER_PERFORMANCE.md) for the paths that can delay the first visible content or a tab switch.
+
+| Responsibility | Code to read first |
+| --- | --- |
+| Select a tab, apply a profile, enforce memory limits and save session state | [CleanroomBrowserStore](Dysprosium/Core/ControlPlane/CleanroomBrowserStore.swift) and [TabLifecyclePolicy](Dysprosium/Core/ControlPlane/TabLifecyclePolicy.swift) |
+| Navigate one tab and handle WebKit callbacks | [CleanroomWebKitSession](Dysprosium/Core/ControlPlane/CleanroomWebKitSession.swift) and [session models](Dysprosium/Core/Models/BrowserSessionModels.swift) |
+| Choose a search engine or user agent and apply the system proxy | [Navigation settings](Dysprosium/Core/ControlPlane/BrowserNavigationSettings.swift) and [WebKit proxy adapter](Dysprosium/Core/ControlPlane/SystemProxyBridge+WebKit.swift) |
+| Select site rules and generate the scripts that run on a page | [Content blocker](Dysprosium/Core/ControlPlane/CleanroomContentBlocker.swift), [page probes](Dysprosium/Core/ControlPlane/BrowserInjectedScripts.swift), [scriptlets](Dysprosium/Core/ControlPlane/BrowserInjectedScripts+Scriptlets.swift) and [cosmetic rules](Dysprosium/Core/ControlPlane/BrowserInjectedScripts+Cosmetics.swift) |
+| Present a webpage or PDF and position the address bar | [Browser workspace](Dysprosium/Views/Browser/BrowserWorkspaceView.swift), [WebKit host](Dysprosium/Views/Browser/NativeWebKitHost.swift), [PDF host](Dysprosium/Views/Browser/NativePDFTabView.swift) and [browser chrome](Dysprosium/Views/Browser/BrowserTopChrome.swift) |
+| Store library records and prepare data for display | [Library models](Dysprosium/Core/Models/BrowserLibraryModels.swift), [bookmark files](Dysprosium/Core/ControlPlane/BookmarkFile.swift) and [download inventory](Dysprosium/Core/Models/DownloadInventory.swift) |
+
+- **Downloads.** A background scan builds a `DownloadInventory` of files, transfer history and storage totals. A filename index associates completed transfers with files already found by the scan. Only unmatched paths need a fallback lookup. The list and inspector share the snapshot. Progress ticks update the active rows without rescanning the folder.
+- **Bookmarks.** The file picker captures its destination profile before loading a file. `BookmarkFile` parses Netscape HTML and Dysprosium JSON away from the main actor. `BrowserSQLiteStore` resolves duplicates and folder relationships in one write transaction and rolls it back on cancellation or a failed statement. The main actor publishes the rows and search indexes together, and only for the appropriate profile.
+
+## 4. Native iOS 27.2 SDK, iPhone Duo Adaptation & Lanthanide Design Tokens
 
 Linked directly against `iphoneos27.2` (`LC_BUILD_VERSION` SDK `27.2`), Dysprosium unlocks full edge-to-edge rendering across both the `5.4"` outer display (`466 × 678 pt`) and `7.6"` inner display (`669 × 951 pt` portrait / `951 × 669 pt` landscape):
 

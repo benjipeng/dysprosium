@@ -1229,7 +1229,7 @@ final class RangeEngineTests: XCTestCase {
         XCTAssertNil(scheduler.vaultFileURL(for: completed))
 
         // Clear off-device history cleanly.
-        scheduler.clearDownloadHistory(onlyOffDevice: true)
+        await scheduler.clearDownloadHistory(onlyOffDevice: true)
         XCTAssertNil(scheduler.job(for: completed.id), "Off-device history entry must clear cleanly")
     }
 
@@ -1294,46 +1294,6 @@ final class RangeEngineTests: XCTestCase {
             customSearchTemplate: "https://search.example.test/?query=%s"
         )
         XCTAssertEqual(custom?.absoluteString, "https://search.example.test/?query=webkit")
-    }
-
-    @MainActor
-    func testBookmarksNetscapeHTMLAndJSONExportImportRoundTripWithDeduplication() async throws {
-        let dirA = FileManager.default.temporaryDirectory
-            .appendingPathComponent("dysprosium-bm-a-\(UUID().uuidString)", isDirectory: true)
-        let dirB = FileManager.default.temporaryDirectory
-            .appendingPathComponent("dysprosium-bm-b-\(UUID().uuidString)", isDirectory: true)
-        let dirC = FileManager.default.temporaryDirectory
-            .appendingPathComponent("dysprosium-bm-c-\(UUID().uuidString)", isDirectory: true)
-        defer {
-            try? FileManager.default.removeItem(at: dirA)
-            try? FileManager.default.removeItem(at: dirB)
-            try? FileManager.default.removeItem(at: dirC)
-        }
-
-        let source = CleanroomBrowserStore(customStateDirectory: dirA)
-        await source.waitForInitialHydration()
-        let folder = try XCTUnwrap(source.createFolder(title: "Research"))
-        source.addBookmark(title: "WebKit Docs & Notes", urlString: "https://webkit.org/docs", folderID: folder.id)
-        source.addBookmark(title: "Swift Evolution", urlString: "https://swift.org/evolution", folderID: nil)
-
-        let htmlData = source.exportBookmarksNetscapeHTML()
-        let jsonData = source.exportBookmarksJSON()
-        XCTAssertTrue(String(decoding: htmlData, as: UTF8.self).contains("NETSCAPE-Bookmark-file-1"))
-
-        let htmlTarget = CleanroomBrowserStore(customStateDirectory: dirB)
-        await htmlTarget.waitForInitialHydration()
-        let importedHTML = htmlTarget.importBookmarks(from: htmlData)
-        XCTAssertGreaterThanOrEqual(importedHTML, 2)
-        XCTAssertTrue(htmlTarget.bookmarks.contains { $0.urlString == "https://webkit.org/docs" })
-        XCTAssertTrue(htmlTarget.favoriteFolders.contains { $0.title == "Research" })
-        // Re-importing same file must deduplicate to 0 new entries
-        XCTAssertEqual(htmlTarget.importBookmarks(from: htmlData), 0)
-
-        let jsonTarget = CleanroomBrowserStore(customStateDirectory: dirC)
-        await jsonTarget.waitForInitialHydration()
-        let importedJSON = jsonTarget.importBookmarks(from: jsonData)
-        XCTAssertGreaterThanOrEqual(importedJSON, 2)
-        XCTAssertEqual(jsonTarget.importBookmarks(from: jsonData), 0)
     }
 
     func testSQLiteReclaimStorageShrinksDiskFootprintAfterClearingHistory() throws {

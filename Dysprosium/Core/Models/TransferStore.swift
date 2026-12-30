@@ -209,16 +209,32 @@ public actor TransferStore {
     }
 
     public func delete(id: UUID) {
-        guard let db = ensureOpen() else { return }
-        let sql = "DELETE FROM transfer_jobs WHERE id = ?1;"
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
-        defer { sqlite3_finalize(stmt) }
+        delete(ids: [id])
+    }
 
-        let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-        sqlite3_bind_text(stmt, 1, id.uuidString, -1, sqliteTransient)
-        _ = sqlite3_step(stmt)
+    /// Clear a selection in one WAL transaction regardless of history size.
+    @discardableResult
+    func delete(ids: Set<UUID>) -> Bool {
+        guard !ids.isEmpty, let db = ensureOpen() else { return false }
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, "DELETE FROM transfer_jobs WHERE id = ?1;", -1, &stmt, nil) == SQLITE_OK,
+              sqlite3_exec(db, "BEGIN IMMEDIATE;", nil, nil, nil) == SQLITE_OK else { return false }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        for id in ids {
+            sqlite3_reset(stmt)
+            guard sqlite3_bind_text(stmt, 1, id.uuidString, -1, transient) == SQLITE_OK,
+                  sqlite3_step(stmt) == SQLITE_DONE else {
+                Self.exec(db, sql: "ROLLBACK;")
+                return false
+            }
+        }
+        guard sqlite3_exec(db, "COMMIT;", nil, nil, nil) == SQLITE_OK else {
+            Self.exec(db, sql: "ROLLBACK;")
+            return false
+        }
         ensureWALSidecarProtection(force: false)
+        return true
     }
 
     /// Truncates the SQLite WAL cleanly into the main database file and re-stamps

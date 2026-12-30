@@ -121,6 +121,8 @@ struct BrowserStartPageView: View {
     @State private var renameFolderText: String = ""
     @State private var exportedBookmarksItem: ExportedBookmarksItem? = nil
     @State private var isImportingBookmarks: Bool = false
+    @State private var importProfileID: String?
+    @State private var bookmarkImportTask: Task<Void, Never>?
     @State private var importResultMessage: String = ""
     @State private var isShowingImportResultAlert: Bool = false
 
@@ -688,7 +690,7 @@ struct BrowserStartPageView: View {
                 let leftGridCols = Array(repeating: GridItem(.flexible(minimum: 52), spacing: 10, alignment: .top), count: 4)
                 let rightGridCols = Array(repeating: GridItem(.flexible(minimum: 52), spacing: 10, alignment: .top), count: 4)
 
-                VStack(alignment: .leading, spacing: 16) {
+                LazyVStack(alignment: .leading, spacing: 16) {
                     ForEach(0..<rowCount, id: \.self) { rowIdx in
                         let rowStart = rowIdx * 8
                         let rowEnd = min(allTiles.count, rowStart + 8)
@@ -924,18 +926,33 @@ struct BrowserStartPageView: View {
 
                     Divider()
 
-                    Button {
-                        isImportingBookmarks = true
-                    } label: {
-                        Label(L("Import Bookmarks…"), systemImage: "square.and.arrow.down")
+                    if let bookmarkImportTask {
+                        Button(role: .cancel) {
+                            bookmarkImportTask.cancel()
+                        } label: {
+                            Label(L("Cancel"), systemImage: "xmark")
+                        }
+                    } else {
+                        Button {
+                            importProfileID = browserStore.activeProfileID
+                            isImportingBookmarks = true
+                        } label: {
+                            Label(L("Import Bookmarks…"), systemImage: "square.and.arrow.down")
+                        }
                     }
                 } label: {
-                    Image(systemName: "ellipsis")
-                        .symbolRenderingMode(.monochrome)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 28, height: 28)
-                        .background(Color(.secondarySystemGroupedBackground), in: Circle())
+                    Group {
+                        if bookmarkImportTask != nil {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "ellipsis")
+                                .symbolRenderingMode(.monochrome)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(width: 28, height: 28)
+                    .background(Color(.secondarySystemGroupedBackground), in: Circle())
                 }
                 .accessibilityLabel(L("Bookmarks Options"))
                 .accessibilityIdentifier("favorites-options-menu")
@@ -1120,12 +1137,11 @@ struct BrowserStartPageView: View {
     }
 
     private func exportBookmarks(asHTML: Bool) {
-        let data = asHTML
-            ? browserStore.exportBookmarksNetscapeHTML()
-            : browserStore.exportBookmarksJSON()
+        let file = browserStore.bookmarkFile
         let filename = asHTML ? "Dysprosium-Bookmarks.html" : "Dysprosium-Bookmarks.json"
         Task { @MainActor in
             let fileURL: URL? = await Task.detached(priority: .userInitiated) {
+                let data = asHTML ? file.exportBookmarksNetscapeHTML() : file.exportBookmarksJSON()
                 let folder = FileManager.default.temporaryDirectory
                     .appendingPathComponent("dys-tmp-bookmarks-\(UUID().uuidString)", isDirectory: true)
                 try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -1144,30 +1160,38 @@ struct BrowserStartPageView: View {
     }
 
     private func handleBookmarksImportResult(_ result: Result<[URL], Error>) {
+        guard let target = importProfileID else { return }
+        importProfileID = nil
         switch result {
         case .success(let urls):
-            guard let url = urls.first else { return }
-            Task { @MainActor in
-                let loadedData: Data? = await Task.detached(priority: .userInitiated) {
-                    let didStart = url.startAccessingSecurityScopedResource()
-                    defer {
-                        if didStart { url.stopAccessingSecurityScopedResource() }
-                    }
+            guard let url = urls.first, bookmarkImportTask == nil else { return }
+            bookmarkImportTask = Task { @MainActor in
+                defer { bookmarkImportTask = nil }
+                let data = await Task.detached(priority: .userInitiated) {
+                    let granted = url.startAccessingSecurityScopedResource()
+                    defer { if granted { url.stopAccessingSecurityScopedResource() } }
                     return try? Data(contentsOf: url)
                 }.value
-                if let loadedData {
-                    let importedCount = browserStore.importBookmarks(from: loadedData)
-                    if importedCount > 0 {
-                        importResultMessage = L("Imported \(importedCount) bookmarks.")
+                guard !Task.isCancelled else { return }
+                do {
+                    if let data {
+                        let count = try await browserStore.importBookmarks(from: data, into: target)
+                        importResultMessage = count > 0
+                            ? L("Imported \(count) bookmarks.")
+                            : L("No new bookmarks found in this file.")
                     } else {
-                        importResultMessage = L("No new bookmarks found in this file.")
+                        importResultMessage = L("Could not read the selected bookmarks file.")
                     }
-                } else {
-                    importResultMessage = L("Could not read the selected bookmarks file.")
+                } catch is CancellationError {
+                    return
+                } catch {
+                    importResultMessage = error.localizedDescription
                 }
+                guard !Task.isCancelled, browserStore.activeProfileID == target else { return }
                 isShowingImportResultAlert = true
             }
         case .failure(let error):
+            guard browserStore.activeProfileID == target else { return }
             importResultMessage = error.localizedDescription
             isShowingImportResultAlert = true
         }

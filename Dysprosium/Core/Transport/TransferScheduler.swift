@@ -12,14 +12,14 @@ public final class TransferScheduler {
 
     public private(set) var jobs: [TransferJob] = [] {
         didSet {
-            let nextActive = jobs.reduce(0) { $0 + ($1.lifecycle.isActive ? 1 : 0) }
-            if nextActive != activeTransferCount {
-                activeTransferCount = nextActive
+            var active = 0
+            var completed = 0
+            for job in jobs {
+                if job.lifecycle.isActive { active += 1 }
+                if job.lifecycle == .completed { completed += 1 }
             }
-            let nextCompleted = jobs.reduce(0) { $0 + ($1.lifecycle == .completed ? 1 : 0) }
-            if nextCompleted != completedJobCount {
-                completedJobCount = nextCompleted
-            }
+            if active != activeTransferCount { activeTransferCount = active }
+            if completed != completedJobCount { completedJobCount = completed }
         }
     }
     public private(set) var activeTransferCount: Int = 0
@@ -480,22 +480,29 @@ public final class TransferScheduler {
     /// Clears completed download history records from SQLite without deleting any on-device files.
     /// - Parameter onlyOffDevice: When `true`, removes only records whose local file has already been
     ///   moved out or deleted; when `false`, clears all completed transfer history records.
-    public func clearDownloadHistory(onlyOffDevice: Bool = false) {
-        let targets: [TransferJob] = jobs.filter { job in
-            guard job.lifecycle == .completed else { return false }
-            if onlyOffDevice {
-                return vaultFileURL(for: job) == nil
-            }
-            return true
+    public func clearDownloadHistory(onlyOffDevice: Bool = false) async {
+        let completed = completedJobs
+        let removeIDs: Set<UUID>
+        if onlyOffDevice {
+            let folder = LiveContainerEnvironment.activeCustomDownloadsURL
+            let missing = await Task.detached(priority: .userInitiated) {
+                var revisions: [UUID: Date] = [:]
+                for job in completed where job.destinationRelativePath.flatMap(Self.resolveVaultFile) == nil {
+                    revisions[job.id] = job.updatedAt
+                }
+                return revisions
+            }.value
+            // A rename or folder change while the provider was responding invalidates that result.
+            guard !Task.isCancelled, folder == LiveContainerEnvironment.activeCustomDownloadsURL else { return }
+            removeIDs = Set(jobs.compactMap { job in
+                job.lifecycle == .completed && missing[job.id] == job.updatedAt ? job.id : nil
+            })
+        } else {
+            removeIDs = Set(completed.map(\.id))
         }
-        guard !targets.isEmpty else { return }
-        let removeIDs = Set(targets.map(\.id))
+        guard !removeIDs.isEmpty else { return }
+        if let store, !(await store.delete(ids: removeIDs)) { return }
         jobs.removeAll { removeIDs.contains($0.id) }
-        Task {
-            for id in removeIDs {
-                await store?.delete(id: id)
-            }
-        }
     }
 
     /// Re-enqueues a fresh transfer from a historical record's original URL, headers, and lane count.
@@ -518,12 +525,16 @@ public final class TransferScheduler {
     }
 
     public func vaultFileURL(for job: TransferJob) -> URL? {
-        guard let rel = job.destinationRelativePath else { return nil }
-        let primary = LiveContainerEnvironment.downloadsDirectory.appendingPathComponent(rel)
+        job.destinationRelativePath.flatMap(Self.resolveVaultFile)
+    }
+
+    nonisolated static func resolveVaultFile(_ rel: String) -> URL? {
+        guard !rel.isEmpty else { return nil }
+        let primary = LiveContainerEnvironment.downloadsDirectory.appendingPathComponent(rel, isDirectory: false)
         if FileManager.default.fileExists(atPath: primary.path) {
             return primary
         }
-        let legacy = LiveContainerEnvironment.legacyVaultDirectory.appendingPathComponent(rel)
+        let legacy = LiveContainerEnvironment.legacyVaultDirectory.appendingPathComponent(rel, isDirectory: false)
         return FileManager.default.fileExists(atPath: legacy.path) ? legacy : nil
     }
 
@@ -1230,11 +1241,11 @@ public final class TransferScheduler {
 
     private func mutateJob(id: UUID, persistImmediately: Bool = true, _ transform: (inout TransferJob) -> Void) {
         guard let idx = jobs.firstIndex(where: { $0.id == id }) else { return }
-        transform(&jobs[idx])
-        jobs[idx].updatedAt = Date()
-        if persistImmediately {
-            persist(jobs[idx])
-        }
+        var updated = jobs[idx]
+        transform(&updated)
+        updated.updatedAt = Date()
+        jobs[idx] = updated
+        if persistImmediately { persist(updated) }
     }
 
     private func persist(_ job: TransferJob) {

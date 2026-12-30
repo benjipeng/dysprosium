@@ -4,392 +4,6 @@ import os
 import UIKit
 import WebKit
 
-public enum BrowserUserAgentProfile: String, CaseIterable, Codable, Identifiable, Sendable {
-    case iosSafari
-    case macosSafari
-
-    public var id: String { rawValue }
-
-    public static let defaultsKey = "dysprosium.browser.userAgentProfile"
-
-    public static var platformDefault: BrowserUserAgentProfile {
-        #if targetEnvironment(macCatalyst)
-        return .macosSafari
-        #else
-        return .iosSafari
-        #endif
-    }
-
-    public static var persistedCurrent: BrowserUserAgentProfile {
-        let raw = CleanroomBrowserStore.readSharedString(forKey: defaultsKey) ?? ""
-        return BrowserUserAgentProfile(rawValue: raw) ?? .platformDefault
-    }
-
-    public var title: String {
-        switch self {
-        case .iosSafari: return L("iOS Safari (Mobile)")
-        case .macosSafari: return L("macOS Safari (Desktop)")
-        }
-    }
-
-    public var shortLabel: String {
-        switch self {
-        case .iosSafari: return "iOS"
-        case .macosSafari: return "macOS"
-        }
-    }
-
-    public var systemImage: String {
-        switch self {
-        case .iosSafari: return "iphone"
-        case .macosSafari: return "laptopcomputer"
-        }
-    }
-
-    public var userAgentString: String {
-        switch self {
-        case .iosSafari: return HLSStreamEngine.iosSafariUserAgent
-        case .macosSafari: return HLSStreamEngine.macosSafariUserAgent
-        }
-    }
-
-    @MainActor
-    public var preferredContentMode: WKWebpagePreferences.ContentMode {
-        switch self {
-        case .iosSafari: return .mobile
-        case .macosSafari: return .desktop
-        }
-    }
-}
-
-public enum BrowserSearchEngine: String, CaseIterable, Codable, Identifiable, Sendable {
-    case duckDuckGo
-    case google
-    case kagi
-    case brave
-    case startpage
-    case custom
-
-    public var id: String { rawValue }
-
-    public static let defaultsKey = "dysprosium.browser.searchEngine"
-    public static let customTemplateDefaultsKey = "dysprosium.browser.customSearchTemplate"
-    public static let defaultCustomTemplate = "https://duckduckgo.com/?q=%s"
-
-    public static var persistedCurrent: BrowserSearchEngine {
-        let raw = CleanroomBrowserStore.readSharedString(forKey: defaultsKey) ?? ""
-        return BrowserSearchEngine(rawValue: raw) ?? .duckDuckGo
-    }
-
-    public static var persistedCustomTemplate: String {
-        let saved = CleanroomBrowserStore.readSharedString(forKey: customTemplateDefaultsKey)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return saved.isEmpty ? defaultCustomTemplate : saved
-    }
-
-    public var title: String {
-        switch self {
-        case .duckDuckGo: return "DuckDuckGo"
-        case .google: return "Google"
-        case .kagi: return "Kagi"
-        case .brave: return L("Brave Search")
-        case .startpage: return "Startpage"
-        case .custom: return L("Custom")
-        }
-    }
-
-    public var host: String {
-        switch self {
-        case .duckDuckGo: return "duckduckgo.com"
-        case .google: return "www.google.com"
-        case .kagi: return "kagi.com"
-        case .brave: return "search.brave.com"
-        case .startpage: return "www.startpage.com"
-        case .custom: return URL(string: Self.persistedCustomTemplate)?.host() ?? "custom"
-        }
-    }
-
-    public var systemImage: String {
-        switch self {
-        case .duckDuckGo: return "shield.lefthalf.filled"
-        case .google: return "magnifyingglass"
-        case .kagi: return "sparkles"
-        case .brave: return "flame"
-        case .startpage: return "eye.slash"
-        case .custom: return "slider.horizontal.3"
-        }
-    }
-
-    private var queryBaseURLString: String {
-        switch self {
-        case .duckDuckGo: return "https://duckduckgo.com/"
-        case .google: return "https://www.google.com/search"
-        case .kagi: return "https://kagi.com/search"
-        case .brave: return "https://search.brave.com/search"
-        case .startpage: return "https://www.startpage.com/sp/search"
-        case .custom: return "https://duckduckgo.com/"
-        }
-    }
-
-    private var queryParamName: String {
-        switch self {
-        case .startpage: return "query"
-        case .duckDuckGo, .google, .kagi, .brave, .custom: return "q"
-        }
-    }
-
-    /// Strict RFC 3986 query-value character set that percent-encodes `+`, `&`, `=`, `#`, `;`, `/`, `?`, `:`
-    /// so queries like `"C++ & a=b #1"` are never mangled into spaces or broken parameters.
-    private static let strictQueryValueAllowed: CharacterSet = {
-        var cs = CharacterSet.urlQueryAllowed
-        cs.remove(charactersIn: "+&=#;/?:")
-        return cs
-    }()
-
-    public func searchURL(for query: String, customTemplate: String? = nil) -> URL? {
-        let encodedValue = query.addingPercentEncoding(withAllowedCharacters: Self.strictQueryValueAllowed) ?? query
-
-        if self == .custom {
-            let template = (customTemplate ?? Self.persistedCustomTemplate)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if !template.isEmpty {
-                if template.contains("%s") {
-                    let substituted = template.replacingOccurrences(of: "%s", with: encodedValue)
-                    if let url = URL(string: substituted),
-                       let scheme = url.scheme?.lowercased(),
-                       scheme == "http" || scheme == "https" {
-                        return url
-                    }
-                } else if template.contains("{searchTerms}") {
-                    let substituted = template.replacingOccurrences(of: "{searchTerms}", with: encodedValue)
-                    if let url = URL(string: substituted),
-                       let scheme = url.scheme?.lowercased(),
-                       scheme == "http" || scheme == "https" {
-                        return url
-                    }
-                } else if var comps = URLComponents(string: template),
-                          let scheme = comps.scheme?.lowercased(),
-                          scheme == "http" || scheme == "https" {
-                    var items = comps.percentEncodedQueryItems ?? []
-                    items.append(URLQueryItem(name: "q", value: encodedValue))
-                    comps.percentEncodedQueryItems = items
-                    if let url = comps.url {
-                        return url
-                    }
-                }
-            }
-        }
-
-        guard var comps = URLComponents(string: queryBaseURLString) else {
-            return nil
-        }
-        comps.percentEncodedQueryItems = [URLQueryItem(name: queryParamName, value: encodedValue)]
-        return comps.url
-    }
-}
-
-/// Alias matching ergonomic naming across views and tests.
-public typealias SearchEngine = BrowserSearchEngine
-
-public struct BrowserFavoriteFolder: Identifiable, Codable, Hashable, Sendable {
-    public let id: String
-    public var parentID: String?
-    public var title: String
-    public var sortOrder: Double
-    public var createdAt: Date
-
-    public init(
-        id: String = UUID().uuidString,
-        parentID: String? = nil,
-        title: String,
-        sortOrder: Double = 0,
-        createdAt: Date = Date()
-    ) {
-        self.id = id
-        self.parentID = parentID
-        self.title = title
-        self.sortOrder = sortOrder
-        self.createdAt = createdAt
-    }
-
-    private enum CodingKeys: String, CodingKey {
-        case id, parentID, title, sortOrder, createdAt
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.id = try c.decode(String.self, forKey: .id)
-        self.parentID = try c.decodeIfPresent(String.self, forKey: .parentID)
-        self.title = try c.decode(String.self, forKey: .title)
-        self.sortOrder = try c.decodeIfPresent(Double.self, forKey: .sortOrder) ?? 0
-        self.createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
-    }
-}
-
-public struct BrowserBookmark: Identifiable, Codable, Hashable, Sendable {
-    public let id: String
-    public var title: String
-    public var urlString: String
-    public var symbolName: String
-    public var folderID: String?
-    public var sortOrder: Double
-
-    public init(
-        id: String = UUID().uuidString,
-        title: String,
-        urlString: String,
-        symbolName: String = "globe",
-        folderID: String? = nil,
-        sortOrder: Double = 0
-    ) {
-        self.id = id
-        self.title = title
-        self.urlString = urlString
-        self.symbolName = symbolName
-        self.folderID = folderID
-        self.sortOrder = sortOrder
-    }
-
-    private enum CodingKeys: String, CodingKey {
-        case id, title, urlString, symbolName, folderID, sortOrder
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.id = try c.decode(String.self, forKey: .id)
-        self.title = try c.decode(String.self, forKey: .title)
-        self.urlString = try c.decode(String.self, forKey: .urlString)
-        self.symbolName = try c.decodeIfPresent(String.self, forKey: .symbolName) ?? "globe"
-        self.folderID = try c.decodeIfPresent(String.self, forKey: .folderID)
-        self.sortOrder = try c.decodeIfPresent(Double.self, forKey: .sortOrder) ?? 0
-    }
-
-    public var displayHost: String {
-        if let host = URL(string: urlString)?.host() {
-            let normalized = LiveContainerEnvironment.HostNormalizer.normalize(host)
-            return normalized.isEmpty ? host : normalized
-        }
-        return urlString
-    }
-}
-
-public struct BrowserHistoryEntry: Identifiable, Codable, Hashable, Sendable {
-    public let id: String
-    public var title: String
-    public var urlString: String
-    public var visitedAt: Date
-
-    public init(id: String = UUID().uuidString, title: String, urlString: String, visitedAt: Date = Date()) {
-        self.id = id
-        self.title = title
-        self.urlString = urlString
-        self.visitedAt = visitedAt
-    }
-
-    public var displayHost: String {
-        if let host = URL(string: urlString)?.host() {
-            let normalized = LiveContainerEnvironment.HostNormalizer.normalize(host)
-            return normalized.isEmpty ? host : normalized
-        }
-        return urlString
-    }
-}
-
-public struct RecentlyClosedTab: Identifiable, Equatable, Codable, Sendable {
-    public let id: UUID
-    public let urlString: String
-    public let title: String
-    public let closedAt: Date
-
-    public init(id: UUID = UUID(), urlString: String, title: String, closedAt: Date = Date()) {
-        self.id = id
-        self.urlString = urlString
-        self.title = title
-        self.closedAt = closedAt
-    }
-
-    public var displayHost: String {
-        if let host = URL(string: urlString)?.host() {
-            let normalized = LiveContainerEnvironment.HostNormalizer.normalize(host)
-            return normalized.isEmpty ? host : normalized
-        }
-        return urlString
-    }
-}
-
-public struct WebsiteDataDomainSummary: Identifiable, Equatable, Sendable {
-    public var id: String { displayName }
-    public let displayName: String
-    public let dataTypes: Set<String>
-    public let hasCookies: Bool
-    public let hasStorage: Bool
-    public let hasCache: Bool
-
-    public init(
-        displayName: String,
-        dataTypes: Set<String>,
-        hasCookies: Bool,
-        hasStorage: Bool,
-        hasCache: Bool
-    ) {
-        self.displayName = displayName
-        self.dataTypes = dataTypes
-        self.hasCookies = hasCookies
-        self.hasStorage = hasStorage
-        self.hasCache = hasCache
-    }
-}
-
-public struct BrowserStorageFootprint: Equatable, Sendable {
-    public let historySQLiteBytes: UInt64
-    public let faviconCacheBytes: UInt64
-    public let webKitCacheBytes: UInt64
-    public let stagingTempBytes: UInt64
-    public let websiteDomainCount: Int
-    public let totalBytes: UInt64
-
-    public init(
-        historySQLiteBytes: UInt64,
-        faviconCacheBytes: UInt64,
-        webKitCacheBytes: UInt64,
-        stagingTempBytes: UInt64,
-        websiteDomainCount: Int,
-        totalBytes: UInt64? = nil
-    ) {
-        self.historySQLiteBytes = historySQLiteBytes
-        self.faviconCacheBytes = faviconCacheBytes
-        self.webKitCacheBytes = webKitCacheBytes
-        self.stagingTempBytes = stagingTempBytes
-        self.websiteDomainCount = websiteDomainCount
-        self.totalBytes = totalBytes ?? (historySQLiteBytes &+ faviconCacheBytes &+ webKitCacheBytes &+ stagingTempBytes)
-    }
-}
-
-public struct BrowsingClearReport: Equatable, Sendable {
-    public let bytesReclaimed: UInt64
-    public let historyEntriesRemoved: Int
-    public let websiteRecordsRemoved: Int
-    public let cookiesRemoved: Int
-    public let temporaryBytesReclaimed: UInt64
-    public let closedTabCount: Int
-
-    public init(
-        bytesReclaimed: UInt64 = 0,
-        historyEntriesRemoved: Int = 0,
-        websiteRecordsRemoved: Int = 0,
-        cookiesRemoved: Int = 0,
-        temporaryBytesReclaimed: UInt64 = 0,
-        closedTabCount: Int = 0
-    ) {
-        self.bytesReclaimed = bytesReclaimed
-        self.historyEntriesRemoved = historyEntriesRemoved
-        self.websiteRecordsRemoved = websiteRecordsRemoved
-        self.cookiesRemoved = cookiesRemoved
-        self.temporaryBytesReclaimed = temporaryBytesReclaimed
-        self.closedTabCount = closedTabCount
-    }
-}
-
 /// Top-level alias matching nested `CleanroomBrowserStore.OmniboxSuggestion`.
 public typealias OmniboxSuggestion = CleanroomBrowserStore.OmniboxSuggestion
 
@@ -425,10 +39,12 @@ public final class CleanroomBrowserStore {
     public private(set) var activeProfileID: String = BrowserProfile.defaultID
     public private(set) var tabs: [CleanroomWebKitSession] = []
     public var activeTabID: UUID
-    public private(set) var bookmarks: [BrowserBookmark] = [] {
-        didSet { rebuildBookmarkURLIndex() }
+    @ObservationIgnored private var favoritesRevision: UInt64 = 0
+    private var favorites = BookmarkSnapshot() {
+        didSet { favoritesRevision &+= 1 }
     }
-    public private(set) var favoriteFolders: [BrowserFavoriteFolder] = []
+    public var bookmarks: [BrowserBookmark] { favorites.file.bookmarks }
+    public var favoriteFolders: [BrowserFavoriteFolder] { favorites.file.favoriteFolders }
     public private(set) var siteRulesByHost: [String: SiteRuleRecord] = [:]
     private var recentlyClosedTabsByProfile: [String: [RecentlyClosedTab]] = [:]
     public var recentlyClosedTabs: [RecentlyClosedTab] {
@@ -770,10 +386,6 @@ public final class CleanroomBrowserStore {
     @ObservationIgnored private var pendingProfileUpserts: [String: BrowserProfile] = [:]
     @ObservationIgnored private var initialHydrationTask: Task<Void, Never>?
     @ObservationIgnored private var lazyOrphanGCTask: Task<Void, Never>?
-    private var bookmarksByFolderIndex: [String?: [BrowserBookmark]] = [:]
-    /// Normalized URL key -> first matching bookmark (array order), rebuilt whenever `bookmarks` changes.
-    /// Stays observable so views calling `isBookmarked(urlString:)` keep tracking bookmark edits.
-    private var bookmarksByNormalizedURL: [String: BrowserBookmark] = [:]
     private var bookmarkCountsByProfileID: [String: Int] = [:]
     private var siteRulesByProfileID: [String: [String: SiteRuleRecord]] = [:]
     /// Ephemeral per-site rules for Private Browsing tabs — never written to `browser.sqlite3`
@@ -786,8 +398,7 @@ public final class CleanroomBrowserStore {
     private struct SQLiteHydrationSnapshot: Sendable {
         let profiles: [BrowserProfile]
         let resolvedActiveProfileID: String
-        let folders: [BrowserFavoriteFolder]
-        let bookmarks: [BrowserBookmark]
+        let favorites: BookmarkSnapshot
         let bookmarkCountsByProfile: [String: Int]
         let totalHistoryCount: Int
         let openTabs: [PersistedOpenTab]
@@ -851,8 +462,7 @@ public final class CleanroomBrowserStore {
                 return SQLiteHydrationSnapshot(
                     profiles: loadedProfiles,
                     resolvedActiveProfileID: resolvedID,
-                    folders: dbStore.loadFolders(profileID: resolvedID),
-                    bookmarks: dbStore.loadBookmarks(profileID: resolvedID),
+                    favorites: dbStore.bookmarkSnapshot(profileID: resolvedID),
                     bookmarkCountsByProfile: dbStore.bookmarkCountsByProfile(),
                     totalHistoryCount: dbStore.totalCount(profileID: resolvedID),
                     openTabs: openTabs,
@@ -1122,10 +732,9 @@ public final class CleanroomBrowserStore {
         }
         syncPreferencesFromActiveProfile(updateThemeStore: true)
 
-        self.favoriteFolders = snapshot.folders
-        self.bookmarks = snapshot.bookmarks
+        self.favorites = snapshot.favorites
         self.bookmarkCountsByProfileID = snapshot.bookmarkCountsByProfile
-        self.bookmarkCountsByProfileID[resolvedProfileID] = snapshot.bookmarks.count
+        self.bookmarkCountsByProfileID[resolvedProfileID] = snapshot.favorites.file.bookmarks.count
         self.totalHistoryCount = snapshot.totalHistoryCount
         self.lastObservedDataVersion = snapshot.dataVersion
         self.siteRulesByProfileID = snapshot.siteRulesByProfile.mapValues { rules in
@@ -1136,7 +745,6 @@ public final class CleanroomBrowserStore {
             )
         }
         self.siteRulesByHost = self.siteRulesByProfileID[resolvedProfileID] ?? [:]
-        self.rebuildBookmarksFolderIndex()
 
         let validProfileIDs = Set(snapshot.profiles.map(\.id))
         let persistedTabs = snapshot.openTabs.filter { validProfileIDs.contains($0.profileID) }
@@ -1318,6 +926,7 @@ public final class CleanroomBrowserStore {
         let db = sqliteStore
         let previousVersion = lastObservedDataVersion
         let currentHostProfileID = activeProfileID
+        let currentFavoritesRevision = favoritesRevision
         Task { @MainActor [weak self] in
             let currentVersion = await Task.detached(priority: .utility) {
                 db.dataVersion()
@@ -1344,8 +953,7 @@ public final class CleanroomBrowserStore {
             let refreshed = await Task.detached(priority: .utility) { () -> (
                 profiles: [BrowserProfile],
                 resolvedProfileID: String,
-                folders: [BrowserFavoriteFolder],
-                bookmarks: [BrowserBookmark],
+                favorites: BookmarkSnapshot,
                 bookmarkCounts: [String: Int],
                 totalHistory: Int,
                 siteRulesByProfile: [String: [SiteRuleRecord]],
@@ -1363,8 +971,7 @@ public final class CleanroomBrowserStore {
                 return (
                     profiles: latestProfiles,
                     resolvedProfileID: resolvedID,
-                    folders: db.loadFolders(profileID: resolvedID),
-                    bookmarks: db.loadBookmarks(profileID: resolvedID),
+                    favorites: db.bookmarkSnapshot(profileID: resolvedID),
                     bookmarkCounts: db.bookmarkCountsByProfile(),
                     totalHistory: db.totalCount(profileID: resolvedID),
                     siteRulesByProfile: allRules,
@@ -1372,6 +979,11 @@ public final class CleanroomBrowserStore {
                     version: db.dataVersion()
                 )
             }.value
+            // A local edit or an import may have completed during the shared-store read.
+            guard self.activeProfileID == currentHostProfileID, self.favoritesRevision == currentFavoritesRevision else {
+                self.refreshFromSharedStoreIfChanged()
+                return
+            }
             let removedProfileIDs = Set(self.profiles.map(\.id)).subtracting(Set(refreshed.profiles.map(\.id)))
             self.profiles = refreshed.profiles
             if let defaultProfile = refreshed.profiles.first(where: \.isDefault) {
@@ -1476,10 +1088,9 @@ public final class CleanroomBrowserStore {
                 }
             }
 
-            self.favoriteFolders = refreshed.folders
-            self.bookmarks = refreshed.bookmarks
+            self.favorites = refreshed.favorites
             self.bookmarkCountsByProfileID = refreshed.bookmarkCounts
-            self.bookmarkCountsByProfileID[self.activeProfileID] = refreshed.bookmarks.count
+            self.bookmarkCountsByProfileID[self.activeProfileID] = refreshed.favorites.file.bookmarks.count
             self.totalHistoryCount = refreshed.totalHistory
             self.siteRulesByProfileID = refreshed.siteRulesByProfile.mapValues { rules in
                 Dictionary(
@@ -1490,7 +1101,6 @@ public final class CleanroomBrowserStore {
             }
             self.siteRulesByHost = self.siteRulesByProfileID[self.activeProfileID] ?? [:]
             self.lastObservedDataVersion = refreshed.version
-            self.rebuildBookmarksFolderIndex()
             self.historyRevision &+= 1
         }
     }
@@ -1546,8 +1156,7 @@ public final class CleanroomBrowserStore {
         UserDefaults.standard.set(targetProfileID, forKey: Self.activeProfileIDDefaultsKey)
         syncPreferencesFromActiveProfile(updateThemeStore: true)
 
-        favoriteFolders = sqliteStore.loadFolders(profileID: targetProfileID)
-        bookmarks = sqliteStore.loadBookmarks(profileID: targetProfileID)
+        favorites = sqliteStore.bookmarkSnapshot(profileID: targetProfileID)
         bookmarkCountsByProfileID[targetProfileID] = bookmarks.count
         totalHistoryCount = sqliteStore.totalCount(profileID: targetProfileID)
         if let cachedRules = siteRulesByProfileID[targetProfileID] {
@@ -1562,7 +1171,6 @@ public final class CleanroomBrowserStore {
             siteRulesByHost = loaded
         }
         lastObservedDataVersion = sqliteStore.dataVersion()
-        rebuildBookmarksFolderIndex()
         historyRevision &+= 1
     }
 
@@ -3101,30 +2709,8 @@ public final class CleanroomBrowserStore {
 
     // MARK: - Favorites & Hierarchical Folder Organization (`browser.sqlite3`)
 
-    private func rebuildBookmarksFolderIndex() {
-        let validFolderIDs = Set(favoriteFolders.map(\.id))
-        var grouped: [String?: [BrowserBookmark]] = [:]
-        for bm in bookmarks {
-            let effectiveFolder = bm.folderID.flatMap { validFolderIDs.contains($0) ? $0 : nil }
-            grouped[effectiveFolder, default: []].append(bm)
-        }
-        bookmarksByFolderIndex = grouped
-    }
-
-    private func rebuildBookmarkURLIndex() {
-        var byURL: [String: BrowserBookmark] = [:]
-        byURL.reserveCapacity(bookmarks.count)
-        for bm in bookmarks {
-            let key = Self.normalizeURLKey(bm.urlString)
-            if byURL[key] == nil {
-                byURL[key] = bm
-            }
-        }
-        bookmarksByNormalizedURL = byURL
-    }
-
     public func bookmarks(inFolder folderID: String?) -> [BrowserBookmark] {
-        bookmarksByFolderIndex[folderID] ?? []
+        favorites.byFolder[folderID] ?? []
     }
 
     public func folder(for id: String?) -> BrowserFavoriteFolder? {
@@ -3140,8 +2726,7 @@ public final class CleanroomBrowserStore {
         let nextOrder = (favoriteFolders.map(\.sortOrder).max() ?? 0) + 100.0
         let created = BrowserFavoriteFolder(parentID: parentID, title: trimmed, sortOrder: nextOrder)
         sqliteStore.upsertFolder(created, profileID: pid)
-        favoriteFolders = sqliteStore.loadFolders(profileID: pid)
-        rebuildBookmarksFolderIndex()
+        favorites = BookmarkSnapshot(folders: sqliteStore.loadFolders(profileID: pid), bookmarks: bookmarks)
         return created
     }
 
@@ -3152,22 +2737,19 @@ public final class CleanroomBrowserStore {
         let pid = activeProfileID
         target.title = trimmed
         sqliteStore.upsertFolder(target, profileID: pid)
-        favoriteFolders = sqliteStore.loadFolders(profileID: pid)
-        rebuildBookmarksFolderIndex()
+        favorites = BookmarkSnapshot(folders: sqliteStore.loadFolders(profileID: pid), bookmarks: bookmarks)
     }
 
     public func deleteFolder(id: String, keepBookmarks: Bool) {
         let pid = activeProfileID
         sqliteStore.deleteFolder(id: id, keepBookmarks: keepBookmarks, profileID: pid)
-        favoriteFolders = sqliteStore.loadFolders(profileID: pid)
-        bookmarks = sqliteStore.loadBookmarks(profileID: pid)
+        favorites = sqliteStore.bookmarkSnapshot(profileID: pid)
         bookmarkCountsByProfileID[pid] = bookmarks.count
-        rebuildBookmarksFolderIndex()
     }
 
     public func existingBookmark(for urlString: String) -> BrowserBookmark? {
         guard !urlString.isEmpty else { return nil }
-        return bookmarksByNormalizedURL[Self.normalizeURLKey(urlString)]
+        return favorites.byURL[BrowserSQLiteStore.normalizeURLKey(urlString)]
     }
 
     public func isBookmarked(urlString: String) -> Bool {
@@ -3220,9 +2802,8 @@ public final class CleanroomBrowserStore {
             )
             sqliteStore.upsertBookmark(created, profileID: pid)
         }
-        bookmarks = sqliteStore.loadBookmarks(profileID: pid)
+        favorites = BookmarkSnapshot(folders: favoriteFolders, bookmarks: sqliteStore.loadBookmarks(profileID: pid))
         bookmarkCountsByProfileID[pid] = bookmarks.count
-        rebuildBookmarksFolderIndex()
     }
 
     public func updateBookmark(id: String, title: String, urlString: String, folderID: String?) {
@@ -3243,16 +2824,15 @@ public final class CleanroomBrowserStore {
             effectiveTitle = cleanTitle
         }
         let pid = activeProfileID
-        if Self.normalizeURLKey(target.urlString) != Self.normalizeURLKey(cleanURL) {
+        if BrowserSQLiteStore.normalizeURLKey(target.urlString) != BrowserSQLiteStore.normalizeURLKey(cleanURL) {
             sqliteStore.deleteBookmark(id: id, profileID: pid)
         }
         target.title = effectiveTitle
         target.urlString = cleanURL
         target.folderID = folderID
         sqliteStore.upsertBookmark(target, profileID: pid)
-        bookmarks = sqliteStore.loadBookmarks(profileID: pid)
+        favorites = BookmarkSnapshot(folders: favoriteFolders, bookmarks: sqliteStore.loadBookmarks(profileID: pid))
         bookmarkCountsByProfileID[pid] = bookmarks.count
-        rebuildBookmarksFolderIndex()
     }
 
     public func moveBookmark(id: String, toFolderID folderID: String?) {
@@ -3260,17 +2840,15 @@ public final class CleanroomBrowserStore {
         let pid = activeProfileID
         target.folderID = folderID
         sqliteStore.upsertBookmark(target, profileID: pid)
-        bookmarks = sqliteStore.loadBookmarks(profileID: pid)
+        favorites = BookmarkSnapshot(folders: favoriteFolders, bookmarks: sqliteStore.loadBookmarks(profileID: pid))
         bookmarkCountsByProfileID[pid] = bookmarks.count
-        rebuildBookmarksFolderIndex()
     }
 
     public func removeBookmark(id: String) {
         let pid = activeProfileID
         sqliteStore.deleteBookmark(id: id, profileID: pid)
-        bookmarks = sqliteStore.loadBookmarks(profileID: pid)
+        favorites = BookmarkSnapshot(folders: favoriteFolders, bookmarks: sqliteStore.loadBookmarks(profileID: pid))
         bookmarkCountsByProfileID[pid] = bookmarks.count
-        rebuildBookmarksFolderIndex()
     }
 
     // MARK: - Local FTS5 Omnibox Autocomplete
@@ -3310,7 +2888,7 @@ public final class CleanroomBrowserStore {
 
             for entry in matchedBookmarks {
                 guard results.count < limit else { break }
-                let key = Self.normalizeURLKey(entry.bookmark.urlString)
+                let key = BrowserSQLiteStore.normalizeURLKey(entry.bookmark.urlString)
                 guard !key.isEmpty, !seenKeys.contains(key) else { continue }
                 seenKeys.insert(key)
                 let title = entry.bookmark.title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3329,7 +2907,7 @@ public final class CleanroomBrowserStore {
                 let places = db.queryTopPlaces(matching: trimmed, limit: max(limit * 2, 12), profileID: pid)
                 for place in places {
                     guard results.count < limit else { break }
-                    let key = Self.normalizeURLKey(place.url)
+                    let key = BrowserSQLiteStore.normalizeURLKey(place.url)
                     guard !key.isEmpty, !seenKeys.contains(key) else { continue }
                     seenKeys.insert(key)
                     let trimmedTitle = place.title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3353,653 +2931,48 @@ public final class CleanroomBrowserStore {
 
     // MARK: - Bookmarks Portability (Netscape HTML & Dysprosium JSON)
 
-    private struct BookmarksExportArchive: Codable {
-        let format: String
-        let version: Int
-        let exportedAt: Date
-        let folders: [BrowserFavoriteFolder]
-        let bookmarks: [BrowserBookmark]
-    }
+    var bookmarkFile: BookmarkFile { favorites.file }
 
-    private struct BookmarksBackupEnvelope: Codable {
-        let folders: [BrowserFavoriteFolder]
-        let bookmarks: [BrowserBookmark]
-    }
+    public func exportBookmarksNetscapeHTML() -> Data { bookmarkFile.exportBookmarksNetscapeHTML() }
+    public func exportBookmarksJSON() -> Data { bookmarkFile.exportBookmarksJSON() }
 
-    public func exportBookmarksNetscapeHTML() -> Data {
-        var lines: [String] = [
-            "<!DOCTYPE NETSCAPE-Bookmark-file-1>",
-            "<!-- This is an automatically generated file. -->",
-            "<META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">",
-            "<TITLE>Bookmarks</TITLE>",
-            "<H1>Bookmarks</H1>",
-            "<DL><p>"
-        ]
-
-        let validFolderIDs = Set(favoriteFolders.map(\.id))
-        let foldersByParent: [String?: [BrowserFavoriteFolder]] = Dictionary(grouping: favoriteFolders) { folder in
-            if let parentID = folder.parentID, validFolderIDs.contains(parentID) {
-                return parentID
-            }
-            return nil
-        }.mapValues { $0.sorted { $0.sortOrder < $1.sortOrder } }
-
-        let bookmarksByFolder: [String?: [BrowserBookmark]] = Dictionary(grouping: bookmarks) { bm in
-            if let folderID = bm.folderID, validFolderIDs.contains(folderID) {
-                return folderID
-            }
-            return nil
-        }.mapValues { $0.sorted { $0.sortOrder < $1.sortOrder } }
-
-        var visitedFolders: Set<String> = []
-
-        func appendSection(parentID: String?, indentLevel: Int) {
-            let indent = String(repeating: "    ", count: indentLevel)
-            for bm in bookmarksByFolder[parentID] ?? [] {
-                let href = Self.escapeHTMLAttribute(bm.urlString)
-                let title = Self.escapeHTMLText(bm.title.isEmpty ? bm.displayHost : bm.title)
-                lines.append("\(indent)<DT><A HREF=\"\(href)\">\(title)</A>")
-            }
-            for folder in foldersByParent[parentID] ?? [] {
-                guard !visitedFolders.contains(folder.id) else { continue }
-                visitedFolders.insert(folder.id)
-                let addDate = Int64(folder.createdAt.timeIntervalSince1970)
-                let title = Self.escapeHTMLText(folder.title)
-                lines.append("\(indent)<DT><H3 ADD_DATE=\"\(addDate)\">\(title)</H3>")
-                lines.append("\(indent)<DL><p>")
-                appendSection(parentID: folder.id, indentLevel: indentLevel + 1)
-                lines.append("\(indent)</DL><p>")
-            }
-        }
-
-        appendSection(parentID: nil, indentLevel: 1)
-        lines.append("</DL><p>")
-        return Data((lines.joined(separator: "\n") + "\n").utf8)
-    }
-
-    public func exportBookmarksJSON() -> Data {
-        let archive = BookmarksExportArchive(
-            format: "dysprosium.bookmarks",
-            version: 1,
-            exportedAt: Date(),
-            folders: favoriteFolders,
-            bookmarks: bookmarks
-        )
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        encoder.dateEncodingStrategy = .iso8601
-        return (try? encoder.encode(archive)) ?? Data("{}".utf8)
-    }
-
-    /// Imports bookmarks (and folders) from either Netscape Bookmark HTML (`<DT><A HREF=...>`, `<H3>`)
-    /// or Dysprosium JSON, deduplicating strictly against existing bookmarks by normalized URL.
-    /// Returns the number of newly imported bookmarks.
+    /// Capture the destination before the first suspension. Profile switches can happen
+    /// while a provider reads the file or while SQLite is importing a large collection.
     @discardableResult
-    public func importBookmarks(from data: Data) -> Int {
-        guard !data.isEmpty else { return 0 }
+    public func importBookmarks(from data: Data, into profileID: String? = nil) async throws -> Int {
+        let target = profileID ?? activeProfileID
+        await waitForInitialHydration()
+        try Task.checkCancellation()
+        guard profiles.contains(where: { $0.id == target }) else { return 0 }
 
-        // 1. Try Dysprosium JSON formats first (versioned archive, backup envelope, or flat bookmark array).
-        if let decoded = Self.decodeJSONBookmarksPayload(from: data) {
-            return applyImportedFoldersAndBookmarks(
-                importedFolders: decoded.folders,
-                importedBookmarks: decoded.bookmarks
-            )
+        let db = sqliteStore
+        let work = Task.detached(priority: .userInitiated) {
+            let parsed = BookmarkFile.parse(data)
+            try Task.checkCancellation()
+            guard let parsed else { return 0 }
+            return try db.importBookmarks(parsed, profileID: target)
         }
-
-        // 2. Fallback to Netscape Bookmark HTML (`<!DOCTYPE NETSCAPE-Bookmark-file-1>` / `<DT><A HREF=...>`).
-        let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1)
-        guard let html, !html.isEmpty else { return 0 }
-        let parsed = Self.parseNetscapeBookmarkHTML(html)
-        guard !parsed.bookmarks.isEmpty else { return 0 }
-        return applyImportedFoldersAndBookmarks(
-            importedFolders: parsed.folders,
-            importedBookmarks: parsed.bookmarks
-        )
-    }
-
-    private struct ImportedFolderSpec {
-        let tempID: String
-        let parentTempID: String?
-        let title: String
-        let sortOrder: Double
-        let createdAt: Date
-    }
-
-    private struct ImportedBookmarkSpec {
-        let title: String
-        let urlString: String
-        let symbolName: String
-        let folderTempID: String?
-        let sortOrder: Double
-    }
-
-    private static func decodeJSONBookmarksPayload(
-        from data: Data
-    ) -> (folders: [ImportedFolderSpec], bookmarks: [ImportedBookmarkSpec])? {
-        let isoDecoder = JSONDecoder()
-        isoDecoder.dateDecodingStrategy = .iso8601
-        let defaultDecoder = JSONDecoder()
-
-        for decoder in [isoDecoder, defaultDecoder] {
-            if let archive = try? decoder.decode(BookmarksExportArchive.self, from: data) {
-                return (
-                    folders: archive.folders.map {
-                        ImportedFolderSpec(
-                            tempID: $0.id,
-                            parentTempID: $0.parentID,
-                            title: $0.title,
-                            sortOrder: $0.sortOrder,
-                            createdAt: $0.createdAt
-                        )
-                    },
-                    bookmarks: archive.bookmarks.map {
-                        ImportedBookmarkSpec(
-                            title: $0.title,
-                            urlString: $0.urlString,
-                            symbolName: $0.symbolName,
-                            folderTempID: $0.folderID,
-                            sortOrder: $0.sortOrder
-                        )
-                    }
-                )
-            }
-            if let envelope = try? decoder.decode(BookmarksBackupEnvelope.self, from: data) {
-                return (
-                    folders: envelope.folders.map {
-                        ImportedFolderSpec(
-                            tempID: $0.id,
-                            parentTempID: $0.parentID,
-                            title: $0.title,
-                            sortOrder: $0.sortOrder,
-                            createdAt: $0.createdAt
-                        )
-                    },
-                    bookmarks: envelope.bookmarks.map {
-                        ImportedBookmarkSpec(
-                            title: $0.title,
-                            urlString: $0.urlString,
-                            symbolName: $0.symbolName,
-                            folderTempID: $0.folderID,
-                            sortOrder: $0.sortOrder
-                        )
-                    }
-                )
-            }
-            if let flatBookmarks = try? decoder.decode([BrowserBookmark].self, from: data) {
-                return (
-                    folders: [],
-                    bookmarks: flatBookmarks.map {
-                        ImportedBookmarkSpec(
-                            title: $0.title,
-                            urlString: $0.urlString,
-                            symbolName: $0.symbolName,
-                            folderTempID: $0.folderID,
-                            sortOrder: $0.sortOrder
-                        )
-                    }
-                )
-            }
+        let inserted = try await withTaskCancellationHandler {
+            try await work.value
+        } onCancel: {
+            work.cancel()
         }
-        return nil
-    }
+        guard inserted > 0 else { return 0 }
 
-    private func applyImportedFoldersAndBookmarks(
-        importedFolders: [ImportedFolderSpec],
-        importedBookmarks: [ImportedBookmarkSpec]
-    ) -> Int {
-        var existingFoldersByKey: [String: String] = [:]
-        var existingFolderIDs: Set<String> = Set(favoriteFolders.map(\.id))
-        for folder in favoriteFolders {
-            let key = "\(folder.parentID ?? "")|\(folder.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())"
-            existingFoldersByKey[key] = folder.id
+        // A committed transaction must be reflected even if its presenting sheet closed.
+        // Retry only if another edit or profile switch raced this asynchronous read.
+        while profiles.contains(where: { $0.id == target }) {
+            let revision = favoritesRevision
+            let snapshot = await Task.detached(priority: .userInitiated) {
+                db.bookmarkSnapshot(profileID: target)
+            }.value
+            guard profiles.contains(where: { $0.id == target }) else { break }
+            guard revision == favoritesRevision else { continue }
+            bookmarkCountsByProfileID[target] = snapshot.file.bookmarks.count
+            if activeProfileID == target { favorites = snapshot }
+            break
         }
-
-        // First validate & deduplicate candidate bookmarks so empty/already-imported files don't create unused folders.
-        var seenURLKeys = Set(bookmarks.map { Self.normalizeURLKey($0.urlString) })
-        var newBookmarks: [ImportedBookmarkSpec] = []
-        newBookmarks.reserveCapacity(importedBookmarks.count)
-
-        for item in importedBookmarks {
-            let trimmedURL = item.urlString.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmedURL.isEmpty,
-                  let parsedURL = URL(string: trimmedURL),
-                  let scheme = parsedURL.scheme?.lowercased(),
-                  (scheme == "http" || scheme == "https") else {
-                continue
-            }
-            let key = Self.normalizeURLKey(trimmedURL)
-            guard !key.isEmpty, !seenURLKeys.contains(key) else { continue }
-            seenURLKeys.insert(key)
-            newBookmarks.append(
-                ImportedBookmarkSpec(
-                    title: item.title,
-                    urlString: trimmedURL,
-                    symbolName: item.symbolName,
-                    folderTempID: item.folderTempID,
-                    sortOrder: item.sortOrder
-                )
-            )
-        }
-
-        guard !newBookmarks.isEmpty else { return 0 }
-
-        // Resolve only folders referenced (directly or as ancestors) by newly imported bookmarks, parents-first.
-        let importedFolderByTempID = Dictionary(uniqueKeysWithValues: importedFolders.map { ($0.tempID, $0) })
-        var neededFolderTempIDs: Set<String> = []
-        for bm in newBookmarks {
-            var cursor = bm.folderTempID
-            var depth = 0
-            while let fID = cursor, depth < 32, !neededFolderTempIDs.contains(fID) {
-                guard let spec = importedFolderByTempID[fID] else { break }
-                neededFolderTempIDs.insert(fID)
-                cursor = spec.parentTempID
-                depth += 1
-            }
-        }
-
-        var resolvedFolderIDByTempID: [String: String] = [:]
-        var foldersToInsert: [BrowserFavoriteFolder] = []
-        var nextFolderOrder = (favoriteFolders.map(\.sortOrder).max() ?? 0) + 100.0
-        var remaining = importedFolders.filter { neededFolderTempIDs.contains($0.tempID) }
-        var progress = true
-
-        while !remaining.isEmpty && progress {
-            progress = false
-            var deferred: [ImportedFolderSpec] = []
-            for spec in remaining {
-                let resolvedParentID: String?
-                if let parentTemp = spec.parentTempID, importedFolderByTempID[parentTemp] != nil {
-                    if let mapped = resolvedFolderIDByTempID[parentTemp] {
-                        resolvedParentID = mapped
-                    } else {
-                        deferred.append(spec)
-                        continue
-                    }
-                } else if let parentTemp = spec.parentTempID, existingFolderIDs.contains(parentTemp) {
-                    resolvedParentID = parentTemp
-                } else {
-                    resolvedParentID = nil
-                }
-
-                let cleanTitle = spec.title.trimmingCharacters(in: .whitespacesAndNewlines)
-                let effectiveTitle = cleanTitle.isEmpty ? "Imported" : cleanTitle
-                let lookupKey = "\(resolvedParentID ?? "")|\(effectiveTitle.lowercased())"
-                if let existingID = existingFoldersByKey[lookupKey] {
-                    resolvedFolderIDByTempID[spec.tempID] = existingID
-                } else {
-                    // Always mint a fresh UUID so importing a Dysprosium JSON backup exported from
-                    // another profile never collides on `favorite_folders.id` primary key.
-                    let created = BrowserFavoriteFolder(
-                        id: UUID().uuidString,
-                        parentID: resolvedParentID,
-                        title: effectiveTitle,
-                        sortOrder: nextFolderOrder,
-                        createdAt: spec.createdAt
-                    )
-                    nextFolderOrder += 100.0
-                    foldersToInsert.append(created)
-                    existingFolderIDs.insert(created.id)
-                    existingFoldersByKey[lookupKey] = created.id
-                    resolvedFolderIDByTempID[spec.tempID] = created.id
-                }
-                progress = true
-            }
-            remaining = deferred
-        }
-
-        var nextBookmarkOrder = (bookmarks.map(\.sortOrder).max() ?? 0) + 100.0
-        var bookmarksToInsert: [BrowserBookmark] = []
-        bookmarksToInsert.reserveCapacity(newBookmarks.count)
-        for item in newBookmarks {
-            let cleanTitle = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
-            let effectiveTitle: String
-            if cleanTitle.isEmpty {
-                let host = URL(string: item.urlString)?.host() ?? ""
-                let normalized = LiveContainerEnvironment.HostNormalizer.normalize(host)
-                effectiveTitle = normalized.isEmpty ? item.urlString : normalized
-            } else {
-                effectiveTitle = cleanTitle
-            }
-
-            let targetFolderID: String? = item.folderTempID.flatMap { tempID in
-                if let mapped = resolvedFolderIDByTempID[tempID] {
-                    return mapped
-                }
-                return existingFolderIDs.contains(tempID) ? tempID : nil
-            }
-
-            let created = BrowserBookmark(
-                title: effectiveTitle,
-                urlString: item.urlString,
-                symbolName: item.symbolName.isEmpty ? "globe" : item.symbolName,
-                folderID: targetFolderID,
-                sortOrder: nextBookmarkOrder
-            )
-            nextBookmarkOrder += 100.0
-            bookmarksToInsert.append(created)
-        }
-
-        let pid = activeProfileID
-        sqliteStore.importFavoritesBatch(
-            folders: foldersToInsert,
-            bookmarks: bookmarksToInsert,
-            profileID: pid
-        )
-        favoriteFolders = sqliteStore.loadFolders(profileID: pid)
-        bookmarks = sqliteStore.loadBookmarks(profileID: pid)
-        bookmarkCountsByProfileID[pid] = bookmarks.count
-        rebuildBookmarksFolderIndex()
-        return bookmarksToInsert.count
-    }
-
-    private static func parseNetscapeBookmarkHTML(
-        _ html: String
-    ) -> (folders: [ImportedFolderSpec], bookmarks: [ImportedBookmarkSpec]) {
-        var folders: [ImportedFolderSpec] = []
-        var bookmarks: [ImportedBookmarkSpec] = []
-        var folderStack: [String?] = [nil]
-        var pendingFolderTempID: String?
-
-        var cursor = html.startIndex
-        while cursor < html.endIndex {
-            guard let ltIndex = html[cursor...].firstIndex(of: "<") else { break }
-
-            // Skip HTML comments (`<!-- ... -->`)
-            if html[ltIndex...].hasPrefix("<!--") {
-                if let commentEnd = html.range(of: "-->", range: ltIndex..<html.endIndex) {
-                    cursor = commentEnd.upperBound
-                    continue
-                }
-                break
-            }
-
-            guard let gtIndex = findTagCloseIndex(in: html, from: html.index(after: ltIndex)) else {
-                break
-            }
-
-            let rawTag = String(html[html.index(after: ltIndex)..<gtIndex])
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let afterTag = html.index(after: gtIndex)
-
-            if rawTag.isEmpty || rawTag.hasPrefix("!") || rawTag.hasPrefix("?") {
-                cursor = afterTag
-                continue
-            }
-
-            let isClosing = rawTag.hasPrefix("/")
-            let body = isClosing ? String(rawTag.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines) : rawTag
-            let nameEnd = body.firstIndex(where: { $0.isWhitespace || $0 == "/" }) ?? body.endIndex
-            let tagName = body[..<nameEnd].lowercased()
-
-            switch (isClosing, tagName) {
-            case (false, "dl"):
-                if let nextFolder = pendingFolderTempID {
-                    folderStack.append(nextFolder)
-                    pendingFolderTempID = nil
-                } else {
-                    folderStack.append(folderStack.last ?? nil)
-                }
-                cursor = afterTag
-
-            case (true, "dl"):
-                if folderStack.count > 1 {
-                    folderStack.removeLast()
-                }
-                pendingFolderTempID = nil
-                cursor = afterTag
-
-            case (false, "h3"):
-                let (innerText, nextCursor) = extractElementInnerText(
-                    in: html,
-                    afterOpenTag: afterTag,
-                    closingTagName: "h3"
-                )
-                let decodedTitle = decodeHTMLEntities(stripHTMLTags(innerText))
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                if !decodedTitle.isEmpty {
-                    let tempID = UUID().uuidString
-                    let parentID = folderStack.last ?? nil
-                    folders.append(
-                        ImportedFolderSpec(
-                            tempID: tempID,
-                            parentTempID: parentID,
-                            title: decodedTitle,
-                            sortOrder: Double(folders.count + 1) * 100.0,
-                            createdAt: Date()
-                        )
-                    )
-                    pendingFolderTempID = tempID
-                } else {
-                    pendingFolderTempID = nil
-                }
-                cursor = nextCursor
-
-            case (false, "a"):
-                // An anchor directly after an `<H3>` without a `<DL>` means that heading had no list.
-                pendingFolderTempID = nil
-                let attrSlice = String(body[nameEnd...])
-                let (innerText, nextCursor) = extractElementInnerText(
-                    in: html,
-                    afterOpenTag: afterTag,
-                    closingTagName: "a"
-                )
-                if let rawHref = extractHTMLAttribute(named: "href", from: attrSlice) {
-                    let decodedHref = decodeHTMLEntities(rawHref)
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    let decodedTitle = decodeHTMLEntities(stripHTMLTags(innerText))
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !decodedHref.isEmpty {
-                        bookmarks.append(
-                            ImportedBookmarkSpec(
-                                title: decodedTitle,
-                                urlString: decodedHref,
-                                symbolName: "globe",
-                                folderTempID: folderStack.last ?? nil,
-                                sortOrder: Double(bookmarks.count + 1) * 100.0
-                            )
-                        )
-                    }
-                }
-                cursor = nextCursor
-
-            default:
-                cursor = afterTag
-            }
-        }
-
-        return (folders, bookmarks)
-    }
-
-    private static func findTagCloseIndex(in html: String, from start: String.Index) -> String.Index? {
-        var quote: Character?
-        var idx = start
-        while idx < html.endIndex {
-            let ch = html[idx]
-            if let q = quote {
-                if ch == q { quote = nil }
-            } else {
-                if ch == "\"" || ch == "'" {
-                    quote = ch
-                } else if ch == ">" {
-                    return idx
-                }
-            }
-            idx = html.index(after: idx)
-        }
-        return nil
-    }
-
-    private static func extractElementInnerText(
-        in html: String,
-        afterOpenTag: String.Index,
-        closingTagName: String
-    ) -> (text: String, nextCursor: String.Index) {
-        let closeToken = "</\(closingTagName)"
-        if let closeRange = html.range(
-            of: closeToken,
-            options: [.caseInsensitive],
-            range: afterOpenTag..<html.endIndex
-        ) {
-            let text = String(html[afterOpenTag..<closeRange.lowerBound])
-            if let closeGT = html[closeRange.upperBound...].firstIndex(of: ">") {
-                return (text, html.index(after: closeGT))
-            }
-            return (text, closeRange.upperBound)
-        }
-        if let nextTag = html[afterOpenTag...].firstIndex(of: "<") {
-            return (String(html[afterOpenTag..<nextTag]), nextTag)
-        }
-        return (String(html[afterOpenTag...]), html.endIndex)
-    }
-
-    private static func extractHTMLAttribute(named targetName: String, from attributes: String) -> String? {
-        let targetLower = targetName.lowercased()
-        var idx = attributes.startIndex
-        while idx < attributes.endIndex {
-            while idx < attributes.endIndex && (attributes[idx].isWhitespace || attributes[idx] == "/") {
-                idx = attributes.index(after: idx)
-            }
-            guard idx < attributes.endIndex else { break }
-
-            let nameStart = idx
-            while idx < attributes.endIndex,
-                  !attributes[idx].isWhitespace,
-                  attributes[idx] != "=",
-                  attributes[idx] != "/" {
-                idx = attributes.index(after: idx)
-            }
-            let attrName = attributes[nameStart..<idx].lowercased()
-
-            while idx < attributes.endIndex && attributes[idx].isWhitespace {
-                idx = attributes.index(after: idx)
-            }
-            guard idx < attributes.endIndex, attributes[idx] == "=" else {
-                continue
-            }
-            idx = attributes.index(after: idx)
-            while idx < attributes.endIndex && attributes[idx].isWhitespace {
-                idx = attributes.index(after: idx)
-            }
-            guard idx < attributes.endIndex else { break }
-
-            let value: String
-            let first = attributes[idx]
-            if first == "\"" || first == "'" {
-                let quote = first
-                idx = attributes.index(after: idx)
-                let valStart = idx
-                while idx < attributes.endIndex && attributes[idx] != quote {
-                    idx = attributes.index(after: idx)
-                }
-                value = String(attributes[valStart..<idx])
-                if idx < attributes.endIndex {
-                    idx = attributes.index(after: idx)
-                }
-            } else {
-                let valStart = idx
-                while idx < attributes.endIndex && !attributes[idx].isWhitespace {
-                    idx = attributes.index(after: idx)
-                }
-                value = String(attributes[valStart..<idx])
-            }
-
-            if attrName == targetLower {
-                return value
-            }
-        }
-        return nil
-    }
-
-    private static func stripHTMLTags(_ input: String) -> String {
-        guard input.contains("<") else { return input }
-        var out = ""
-        out.reserveCapacity(input.count)
-        var insideTag = false
-        for ch in input {
-            if ch == "<" {
-                insideTag = true
-            } else if ch == ">" {
-                insideTag = false
-            } else if !insideTag {
-                out.append(ch)
-            }
-        }
-        return out
-    }
-
-    private static func escapeHTMLText(_ input: String) -> String {
-        var out = ""
-        out.reserveCapacity(input.count)
-        for ch in input {
-            switch ch {
-            case "&": out.append("&amp;")
-            case "<": out.append("&lt;")
-            case ">": out.append("&gt;")
-            default: out.append(ch)
-            }
-        }
-        return out
-    }
-
-    private static func escapeHTMLAttribute(_ input: String) -> String {
-        var out = ""
-        out.reserveCapacity(input.count)
-        for ch in input {
-            switch ch {
-            case "&": out.append("&amp;")
-            case "\"": out.append("&quot;")
-            case "<": out.append("&lt;")
-            case ">": out.append("&gt;")
-            default: out.append(ch)
-            }
-        }
-        return out
-    }
-
-    private static func decodeHTMLEntities(_ input: String) -> String {
-        guard input.contains("&") else { return input }
-        var out = ""
-        out.reserveCapacity(input.count)
-        var idx = input.startIndex
-        while idx < input.endIndex {
-            if input[idx] == "&",
-               let semi = input[idx...].firstIndex(of: ";"),
-               input.distance(from: idx, to: semi) <= 12 {
-                let entity = String(input[input.index(after: idx)..<semi])
-                if let decoded = decodeSingleHTMLEntity(entity) {
-                    out.append(decoded)
-                    idx = input.index(after: semi)
-                    continue
-                }
-            }
-            out.append(input[idx])
-            idx = input.index(after: idx)
-        }
-        return out
-    }
-
-    private static func decodeSingleHTMLEntity(_ entity: String) -> String? {
-        switch entity.lowercased() {
-        case "amp": return "&"
-        case "lt": return "<"
-        case "gt": return ">"
-        case "quot": return "\""
-        case "apos": return "'"
-        case "nbsp": return " "
-        default:
-            if entity.hasPrefix("#x") || entity.hasPrefix("#X") {
-                if let code = UInt32(entity.dropFirst(2), radix: 16),
-                   let scalar = UnicodeScalar(code) {
-                    return String(scalar)
-                }
-            } else if entity.hasPrefix("#") {
-                if let code = UInt32(entity.dropFirst(1), radix: 10),
-                   let scalar = UnicodeScalar(code) {
-                    return String(scalar)
-                }
-            }
-            return nil
-        }
+        return inserted
     }
 
     // MARK: - SQLite3 WAL-Backed History & Zero-Ghost-Storage Clearing
@@ -4701,9 +3674,6 @@ public final class CleanroomBrowserStore {
         }
     }
 
-    nonisolated private static func normalizeURLKey(_ s: String) -> String {
-        s.trimmingCharacters(in: CharacterSet(charactersIn: "/ ")).lowercased()
-    }
 }
 
 @MainActor

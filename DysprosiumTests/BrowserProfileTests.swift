@@ -393,7 +393,7 @@ final class BrowserProfileTests: XCTestCase {
             let work = try XCTUnwrap(store.createProfile(name: "Work", palettePreset: .ultramarine, copyFavoritesFromDefault: false, activate: true))
             XCTAssertTrue(store.bookmarks.isEmpty, "Fresh secondary profile must start without Personal starter bookmarks")
 
-            let importedCount = store.importBookmarks(from: exportedJSON)
+            let importedCount = try await store.importBookmarks(from: exportedJSON)
             XCTAssertEqual(importedCount, baselineBookmarkCount + 1)
             XCTAssertEqual(store.favoriteFolders.map(\.title), ["Engineering"])
             let workFolder = try XCTUnwrap(store.favoriteFolders.first)

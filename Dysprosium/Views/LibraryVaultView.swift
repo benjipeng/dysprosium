@@ -4,23 +4,6 @@ import QuickLook
 import SwiftUI
 import UIKit
 
-/// Merged representation of a saved file in `Downloads/` combining live filesystem attributes
-/// with optional `TransferScheduler` provenance metadata.
-struct MergedVaultEntry: Identifiable, Hashable {
-    let id: String
-    let fileURL: URL
-    let filename: String
-    let displayTitle: String
-    let subtitle: String
-    let sourceDomain: String?
-    let byteSize: Int64
-    let modifiedAt: Date
-    let mediaKind: LiveContainerEnvironment.DownloadedVaultItem.MediaKind
-    let supportsVideoThumbnail: Bool
-    let supportsNativeAVPlayback: Bool
-    let trackedJobID: UUID?
-}
-
 /// Selection state shared between the left `Downloads` list and the right `60%` `UISplitArrangement` inspector.
 enum DownloadsSelection: Hashable {
     case activeTransfer(UUID)
@@ -163,8 +146,16 @@ struct LibraryVaultView: View {
     @State private var isShowingNewTransferSheet: Bool = false
     @State private var viewportWidth: CGFloat = 0
     @State private var activeVerticalHingeMidX: CGFloat? = nil
-    @State private var diskItems: [LiveContainerEnvironment.DownloadedVaultItem] = []
-    @State private var freeDiskSpaceBytes: Int64?
+    @Environment(\.locale) private var locale
+    @State private var inventory = DownloadInventory()
+    @State private var refreshRevision = 0
+
+    private struct ScanRequest: Equatable {
+        let revision: Int
+        let folderRevision: Int
+        let completedCount: Int
+        let locale: Locale
+    }
     @State private var activeAVEntry: MergedVaultEntry?
     @State private var quickLookURL: URL?
     @State private var searchQuery: String = ""
@@ -190,93 +181,10 @@ struct LibraryVaultView: View {
         scheduler.jobs.filter { $0.lifecycle != .completed }
     }
 
-    private var allMergedEntries: [MergedVaultEntry] {
-        let completedJobs = scheduler.completedJobs
-        var matchedJobIDs = Set<UUID>()
-        var entries: [MergedVaultEntry] = []
-
-        for item in diskItems {
-            let matchingJob = completedJobs.first { job in
-                if let rel = job.destinationRelativePath, rel == item.filename {
-                    return true
-                }
-                if let jobURL = scheduler.vaultFileURL(for: job),
-                   jobURL.standardizedFileURL.path == item.fileURL.standardizedFileURL.path {
-                    return true
-                }
-                return false
-            }
-
-            if let job = matchingJob {
-                matchedJobIDs.insert(job.id)
-                let size = item.byteSize > 0 ? item.byteSize : job.downloadedBytes
-                entries.append(
-                    MergedVaultEntry(
-                        id: item.id,
-                        fileURL: item.fileURL,
-                        filename: item.filename,
-                        displayTitle: item.filename,
-                        subtitle: "\(DysprosiumFormatters.bytes(size)) · \(job.siteDomain)",
-                        sourceDomain: job.siteDomain,
-                        byteSize: size,
-                        modifiedAt: item.modifiedAt,
-                        mediaKind: item.mediaKind,
-                        supportsVideoThumbnail: item.supportsVideoThumbnail,
-                        supportsNativeAVPlayback: item.supportsNativeAVPlayback,
-                        trackedJobID: job.id
-                    )
-                )
-            } else {
-                let ext = item.fileURL.pathExtension.uppercased()
-                let kindLabel = ext.isEmpty ? item.mediaKind.localizedTitle : ext
-                entries.append(
-                    MergedVaultEntry(
-                        id: item.id,
-                        fileURL: item.fileURL,
-                        filename: item.filename,
-                        displayTitle: item.filename,
-                        subtitle: "\(DysprosiumFormatters.bytes(item.byteSize)) · \(kindLabel)",
-                        sourceDomain: nil,
-                        byteSize: item.byteSize,
-                        modifiedAt: item.modifiedAt,
-                        mediaKind: item.mediaKind,
-                        supportsVideoThumbnail: item.supportsVideoThumbnail,
-                        supportsNativeAVPlayback: item.supportsNativeAVPlayback,
-                        trackedJobID: nil
-                    )
-                )
-            }
-        }
-
-        for job in completedJobs where !matchedJobIDs.contains(job.id) {
-            guard let fileURL = scheduler.vaultFileURL(for: job) else { continue }
-            let filename = fileURL.lastPathComponent
-            let kind = LiveContainerEnvironment.DownloadedVaultItem.MediaKind.infer(from: filename)
-            let ext = (filename as NSString).pathExtension.lowercased()
-            entries.append(
-                MergedVaultEntry(
-                    id: fileURL.standardizedFileURL.path,
-                    fileURL: fileURL,
-                    filename: filename,
-                    displayTitle: job.title,
-                    subtitle: "\(DysprosiumFormatters.bytes(job.downloadedBytes)) · \(job.siteDomain)",
-                    sourceDomain: job.siteDomain,
-                    byteSize: job.downloadedBytes,
-                    modifiedAt: job.updatedAt,
-                    mediaKind: kind,
-                    supportsVideoThumbnail: ["mp4", "m4v", "mov"].contains(ext),
-                    supportsNativeAVPlayback: ["mp4", "m4v", "mov", "ts", "m4a", "mp3", "wav", "aac"].contains(ext),
-                    trackedJobID: job.id
-                )
-            )
-        }
-
-        return entries
-    }
-
     private var filteredAndSortedEntries: [MergedVaultEntry] {
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let filtered = allMergedEntries.filter { entry in
+        if q.isEmpty && kindFilter == .all && sortOrder == .newest { return inventory.entries }
+        let filtered = inventory.entries.filter { entry in
             let matchesKind: Bool = switch kindFilter {
             case .all: true
             case .video: entry.mediaKind == .video
@@ -292,7 +200,7 @@ struct LibraryVaultView: View {
 
         switch sortOrder {
         case .newest:
-            return filtered.sorted { $0.modifiedAt > $1.modifiedAt }
+            return filtered
         case .largest:
             return filtered.sorted { $0.byteSize > $1.byteSize }
         case .alphabetical:
@@ -300,22 +208,10 @@ struct LibraryVaultView: View {
         }
     }
 
-    private var totalDownloadedBytes: Int64 {
-        allMergedEntries.reduce(0) { $0 + max(0, $1.byteSize) }
-    }
-
-    /// Completed SQLite transfer records whose local file has been moved out or deleted to free space.
-    private var allOffDeviceHistoryJobs: [TransferJob] {
-        let onDeviceJobIDs = Set(allMergedEntries.compactMap(\.trackedJobID))
-        return scheduler.completedJobs
-            .filter { !onDeviceJobIDs.contains($0.id) }
-            .sorted { ($0.effectiveCompletedAt ?? $0.updatedAt) > ($1.effectiveCompletedAt ?? $1.updatedAt) }
-    }
-
     private var visibleOffDeviceHistoryJobs: [TransferJob] {
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return allOffDeviceHistoryJobs }
-        return allOffDeviceHistoryJobs.filter { job in
+        guard !q.isEmpty else { return inventory.history }
+        return inventory.history.filter { job in
             job.title.lowercased().contains(q)
                 || job.siteDomain.lowercased().contains(q)
                 || job.compactInsightSummary.lowercased().contains(q)
@@ -324,9 +220,11 @@ struct LibraryVaultView: View {
 
     /// Resolves the active inspector target: if a previously selected transfer just hit 100%,
     /// smoothly promotes the inspector to its newly saved file entry without losing selection!
-    private var resolvedInspectorSelection: DownloadsSelection? {
-        let entries = filteredAndSortedEntries
-        let history = visibleOffDeviceHistoryJobs
+    private func resolvedInspectorSelection(
+        entries: [MergedVaultEntry],
+        history: [TransferJob],
+        incompleteJobs: [TransferJob]
+    ) -> DownloadsSelection? {
         if let selection {
             switch selection {
             case .activeTransfer(let jobID):
@@ -362,9 +260,16 @@ struct LibraryVaultView: View {
     }
 
     var body: some View {
-        let entries = allMergedEntries
         let visibleEntries = filteredAndSortedEntries
-        let activeSelection = resolvedInspectorSelection
+        let activeJobs = incompleteJobs
+        let historyJobs = visibleOffDeviceHistoryJobs
+        let activeSelection = resolvedInspectorSelection(
+            entries: visibleEntries, history: historyJobs, incompleteJobs: activeJobs
+        )
+        let request = ScanRequest(
+            revision: refreshRevision, folderRevision: saveFolderManager.revision,
+            completedCount: scheduler.completedJobCount, locale: locale
+        )
         let isRenamingBinding = Binding<Bool>(
             get: { renamingEntry != nil },
             set: { if !$0 { renamingEntry = nil } }
@@ -383,7 +288,7 @@ struct LibraryVaultView: View {
             if isSplitExpanded {
                 HStack(spacing: 0) {
                     downloadsMasterList(
-                        allCount: entries.count,
+                        activeJobs: activeJobs, historyJobs: historyJobs,
                         visibleEntries: visibleEntries,
                         activeSelection: activeSelection,
                         isSplitExpanded: true
@@ -407,7 +312,7 @@ struct LibraryVaultView: View {
                 }
             } else {
                 downloadsMasterList(
-                    allCount: entries.count,
+                    activeJobs: activeJobs, historyJobs: historyJobs,
                     visibleEntries: visibleEntries,
                     activeSelection: activeSelection,
                     isSplitExpanded: false
@@ -456,14 +361,23 @@ struct LibraryVaultView: View {
                 .navigationTitle(L("Inspector"))
                 .navigationBarTitleDisplayMode(.inline)
         }
-        .task {
-            refreshDiskInventory()
-        }
-        .onChange(of: scheduler.completedJobCount) { _, _ in
-            refreshDiskInventory()
-        }
-        .onChange(of: saveFolderManager.revision) { _, _ in
-            refreshDiskInventory()
+        .task(id: request) {
+            let completed = scheduler.completedJobs
+            let scan = Task.detached(priority: .userInitiated) {
+                let files = LiveContainerEnvironment.scanDownloadedFiles()
+                return DownloadInventory(
+                    files: files,
+                    completedJobs: completed,
+                    availableBytes: LiveContainerEnvironment.availableDiskSpaceBytes
+                )
+            }
+            let result = await withTaskCancellationHandler {
+                await scan.value
+            } onCancel: {
+                scan.cancel()
+            }
+            guard !Task.isCancelled else { return }
+            inventory = result
         }
         .saveFolderPickerFlow($saveFolderFlow) {
             refreshDiskInventory()
@@ -519,7 +433,8 @@ struct LibraryVaultView: View {
                 clearHistoryOnlyOffDevice ? L("Clear Off-Device History") : L("Clear All Transfer History"),
                 role: .destructive
             ) {
-                scheduler.clearDownloadHistory(onlyOffDevice: clearHistoryOnlyOffDevice)
+                let onlyOffDevice = clearHistoryOnlyOffDevice
+                Task { await scheduler.clearDownloadHistory(onlyOffDevice: onlyOffDevice) }
                 if case .historyRecord = selection {
                     selection = nil
                 }
@@ -556,12 +471,13 @@ struct LibraryVaultView: View {
     // MARK: - Left Master List (`Active Transfers` + `Saved Files` + `Storage`)
 
     private func downloadsMasterList(
-        allCount: Int,
+        activeJobs: [TransferJob],
+        historyJobs: [TransferJob],
         visibleEntries: [MergedVaultEntry],
         activeSelection: DownloadsSelection?,
         isSplitExpanded: Bool
     ) -> some View {
-        let activeJobs = incompleteJobs
+        let allCount = inventory.entries.count
 
         return List {
             // 0. Multi-Instance LiveContainer Host Grant Prompt (LC 2 -> LC 1 shared folder link)
@@ -666,8 +582,7 @@ struct LibraryVaultView: View {
             }
 
             // 2. Completed Local Files in `Documents/Downloads/`
-            let historyJobs = visibleOffDeviceHistoryJobs
-            if allCount == 0 && activeJobs.isEmpty && allOffDeviceHistoryJobs.isEmpty {
+            if allCount == 0 && activeJobs.isEmpty && inventory.history.isEmpty {
                 Section {
                     ContentUnavailableView(
                         L("No Downloads Yet"),
@@ -870,12 +785,12 @@ struct LibraryVaultView: View {
                 }
 
                 LabeledContent(L("Downloaded")) {
-                    Text(L("\(DysprosiumFormatters.bytes(totalDownloadedBytes)) · \(allCount) files"))
+                    Text(L("\(DysprosiumFormatters.bytes(inventory.totalBytes)) · \(allCount) files"))
                         .font(.subheadline.monospacedDigit())
                         .foregroundStyle(.primary)
                 }
 
-                if let free = freeDiskSpaceBytes {
+                if let free = inventory.availableBytes {
                     LabeledContent(L("Available on Device")) {
                         Text(DysprosiumFormatters.bytes(free))
                             .font(.subheadline.monospacedDigit())
@@ -930,14 +845,14 @@ struct LibraryVaultView: View {
             if let job = scheduler.jobs.first(where: { $0.id == jobID }) {
                 TransferInspectorView(
                     job: job,
-                    vaultFileURL: scheduler.vaultFileURL(for: job),
+                    vaultFileURL: inventory.entries.first(where: { $0.trackedJobID == job.id })?.fileURL,
                     isEmbeddedInSplit: isEmbedded
                 )
             } else {
                 ContentUnavailableView(L("Transfer Completed"), systemImage: "checkmark.circle")
             }
         case .savedFile(let fileID):
-            if let entry = visibleEntries.first(where: { $0.id == fileID }) ?? allMergedEntries.first(where: { $0.id == fileID }) {
+            if let entry = visibleEntries.first(where: { $0.id == fileID }) ?? inventory.entries.first(where: { $0.id == fileID }) {
                 let trackedJob = entry.trackedJobID.flatMap { scheduler.job(for: $0) }
                 VaultFileInspectorView(
                     entry: entry,
@@ -1075,18 +990,11 @@ struct LibraryVaultView: View {
     }
 
     private func refreshDiskInventory() {
-        Task.detached(priority: .userInitiated) {
-            let scanned = LiveContainerEnvironment.scanDownloadedFiles()
-            let freeBytes = LiveContainerEnvironment.availableDiskSpaceBytes
-            await MainActor.run {
-                diskItems = scanned
-                freeDiskSpaceBytes = freeBytes
-            }
-        }
+        refreshRevision &+= 1
     }
 
     private func deleteEntry(_ entry: MergedVaultEntry) {
-        diskItems.removeAll { $0.id == entry.id }
+        inventory.removeFile(id: entry.id)
         Task { @MainActor in
             if let jobID = entry.trackedJobID {
                 await scheduler.removeAsync(id: jobID, deleteVaultFile: true)
@@ -1100,7 +1008,7 @@ struct LibraryVaultView: View {
     }
 
     private func removeLocalFileKeepingHistory(_ entry: MergedVaultEntry) {
-        diskItems.removeAll { $0.id == entry.id }
+        inventory.removeFile(id: entry.id)
         if let jobID = entry.trackedJobID {
             selection = .historyRecord(jobID)
             if compactInspectorSelection == .savedFile(entry.id) {

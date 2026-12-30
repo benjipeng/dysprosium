@@ -1723,7 +1723,8 @@ public final class BrowserSQLiteStore: @unchecked Sendable {
         writeFavoritesBackupMirrorLocked(db)
     }
 
-    private func upsertFolderLocked(_ db: OpaquePointer, folder: BrowserFavoriteFolder, profileID: String) {
+    @discardableResult
+    private func upsertFolderLocked(_ db: OpaquePointer, folder: BrowserFavoriteFolder, profileID: String) -> Bool {
         let sql = """
             INSERT INTO favorite_folders (id, profile_id, parent_id, title, sort_order, created_at_ms)
             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -1734,16 +1735,15 @@ public final class BrowserSQLiteStore: @unchecked Sendable {
             WHERE favorite_folders.profile_id = excluded.profile_id;
             """
         var stmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-            Self.bindText(stmt, index: 1, value: folder.id)
-            Self.bindText(stmt, index: 2, value: profileID)
-            Self.bindOptionalText(stmt, index: 3, value: folder.parentID)
-            Self.bindText(stmt, index: 4, value: folder.title)
-            sqlite3_bind_double(stmt, 5, folder.sortOrder)
-            sqlite3_bind_int64(stmt, 6, Self.epochMilliseconds(folder.createdAt))
-            _ = sqlite3_step(stmt)
-        }
-        sqlite3_finalize(stmt)
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return false }
+        Self.bindText(stmt, index: 1, value: folder.id)
+        Self.bindText(stmt, index: 2, value: profileID)
+        Self.bindOptionalText(stmt, index: 3, value: folder.parentID)
+        Self.bindText(stmt, index: 4, value: folder.title)
+        sqlite3_bind_double(stmt, 5, folder.sortOrder)
+        sqlite3_bind_int64(stmt, 6, Self.epochMilliseconds(folder.createdAt))
+        return sqlite3_step(stmt) == SQLITE_DONE
     }
 
     public func deleteFolder(id: String, keepBookmarks: Bool, profileID: String? = nil) {
@@ -1801,32 +1801,37 @@ public final class BrowserSQLiteStore: @unchecked Sendable {
         writeFavoritesBackupMirrorLocked(db)
     }
 
+    private static let bookmarkUpsertSQL = """
+        INSERT INTO favorites (id, profile_id, folder_id, title, url_key, url, symbol_name, sort_order, created_at_ms)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        ON CONFLICT(profile_id, url_key) DO UPDATE SET
+            folder_id = excluded.folder_id,
+            title = excluded.title,
+            url = excluded.url,
+            symbol_name = excluded.symbol_name,
+            sort_order = excluded.sort_order;
+        """
+
     private func upsertBookmarkLocked(_ db: OpaquePointer, bm: BrowserBookmark, profileID: String) {
-        let urlKey = Self.normalizeURLKey(bm.urlString)
-        let sql = """
-            INSERT INTO favorites (id, profile_id, folder_id, title, url_key, url, symbol_name, sort_order, created_at_ms)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-            ON CONFLICT(profile_id, url_key) DO UPDATE SET
-                folder_id = excluded.folder_id,
-                title = excluded.title,
-                url = excluded.url,
-                symbol_name = excluded.symbol_name,
-                sort_order = excluded.sort_order;
-            """
         var stmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-            Self.bindText(stmt, index: 1, value: bm.id)
-            Self.bindText(stmt, index: 2, value: profileID)
-            Self.bindOptionalText(stmt, index: 3, value: bm.folderID)
-            Self.bindText(stmt, index: 4, value: bm.title)
-            Self.bindText(stmt, index: 5, value: urlKey)
-            Self.bindText(stmt, index: 6, value: bm.urlString)
-            Self.bindText(stmt, index: 7, value: bm.symbolName)
-            sqlite3_bind_double(stmt, 8, bm.sortOrder)
-            sqlite3_bind_int64(stmt, 9, Self.epochMilliseconds(Date()))
-            _ = sqlite3_step(stmt)
-        }
-        sqlite3_finalize(stmt)
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, Self.bookmarkUpsertSQL, -1, &stmt, nil) == SQLITE_OK, let stmt else { return }
+        _ = Self.writeBookmark(bm, profileID: profileID, using: stmt)
+    }
+
+    private static func writeBookmark(_ bm: BrowserBookmark, profileID: String, using stmt: OpaquePointer) -> Bool {
+        sqlite3_reset(stmt)
+        sqlite3_clear_bindings(stmt)
+        bindText(stmt, index: 1, value: bm.id)
+        bindText(stmt, index: 2, value: profileID)
+        bindOptionalText(stmt, index: 3, value: bm.folderID)
+        bindText(stmt, index: 4, value: bm.title)
+        bindText(stmt, index: 5, value: normalizeURLKey(bm.urlString))
+        bindText(stmt, index: 6, value: bm.urlString)
+        bindText(stmt, index: 7, value: bm.symbolName)
+        sqlite3_bind_double(stmt, 8, bm.sortOrder)
+        sqlite3_bind_int64(stmt, 9, epochMilliseconds(Date()))
+        return sqlite3_step(stmt) == SQLITE_DONE
     }
 
     public func deleteBookmark(id: String, profileID: String? = nil) {
@@ -1848,6 +1853,62 @@ public final class BrowserSQLiteStore: @unchecked Sendable {
         _ = sqlite3_wal_checkpoint_v2(db, nil, SQLITE_CHECKPOINT_TRUNCATE, nil, nil)
         ensureWALSidecarProtectionLocked(force: true)
         writeFavoritesBackupMirrorLocked(db)
+    }
+
+    func bookmarkSnapshot(profileID: String) -> BookmarkSnapshot {
+        let rows = lock.withLock { () -> BookmarkFile in
+            guard let db = ensureOpenLocked() else { return BookmarkFile(favoriteFolders: [], bookmarks: []) }
+            return BookmarkFile(
+                favoriteFolders: loadFoldersLocked(db, profileID: profileID),
+                bookmarks: loadBookmarksLocked(db, profileID: profileID)
+            )
+        }
+        return BookmarkSnapshot(folders: rows.favoriteFolders, bookmarks: rows.bookmarks)
+    }
+
+    /// Resolve duplicates against the current profile inside the write transaction, including
+    /// changes from a second LiveContainer host. No partial import survives a failed statement.
+    func importBookmarks(_ parsed: BookmarkFile.Parsed, profileID: String) throws -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        try Task.checkCancellation()
+        guard let db = ensureOpenLocked(), Self.exec(db, sql: "BEGIN IMMEDIATE TRANSACTION;") else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        var didCommit = false
+        defer { if !didCommit { Self.exec(db, sql: "ROLLBACK;") } }
+        guard loadProfilesLocked(db).contains(where: { $0.id == profileID }) else { return 0 }
+        let current = BookmarkFile(
+            favoriteFolders: loadFoldersLocked(db, profileID: profileID),
+            bookmarks: loadBookmarksLocked(db, profileID: profileID)
+        )
+        let additions = try current.additions(from: parsed)
+        guard !additions.bookmarks.isEmpty else { return 0 }
+
+        for folder in additions.favoriteFolders {
+            try Task.checkCancellation()
+            guard upsertFolderLocked(db, folder: folder, profileID: profileID) else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+        }
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_prepare_v2(db, Self.bookmarkUpsertSQL, -1, &statement, nil) == SQLITE_OK, let statement else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        for bookmark in additions.bookmarks {
+            try Task.checkCancellation()
+            guard Self.writeBookmark(bookmark, profileID: profileID, using: statement) else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+        }
+        try Task.checkCancellation()
+        guard Self.exec(db, sql: "COMMIT;") else { throw CocoaError(.fileWriteUnknown) }
+        didCommit = true
+        _ = sqlite3_wal_checkpoint_v2(db, nil, SQLITE_CHECKPOINT_TRUNCATE, nil, nil)
+        ensureWALSidecarProtectionLocked(force: true)
+        writeFavoritesBackupMirrorLocked(db)
+        return additions.bookmarks.count
     }
 
     /// Batch-imports folders (parents-first so `FOREIGN KEY(parent_id)` never fails) and bookmarks
@@ -2463,7 +2524,7 @@ public final class BrowserSQLiteStore: @unchecked Sendable {
         Int64((date.timeIntervalSince1970 * 1000.0).rounded())
     }
 
-    private static func normalizeURLKey(_ s: String) -> String {
+    static func normalizeURLKey(_ s: String) -> String {
         s.trimmingCharacters(in: CharacterSet(charactersIn: "/ ")).lowercased()
     }
 
