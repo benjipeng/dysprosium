@@ -682,6 +682,7 @@ extension BrowserInjectedScripts {
                 let scanTimer = null;
                 let scanScheduled = false;
                 let cursor = null;
+                let initialPass = true;
                 let draining = false;
                 let listenersTornDown = false;
                 let obs = null;
@@ -782,7 +783,7 @@ extension BrowserInjectedScripts {
                     const pendingWrites = [];
                     do {
                         const next = cursor.next();
-                        if (next.done) { cursor = null; break; }
+                        if (next.done) { cursor = null; initialPass = false; break; }
                         if (next.value) collectMatches(next.value.rule, next.value.node, styleCache, pendingWrites);
                     } while (pendingWrites.length < 64 && performance.now() < deadline);
 
@@ -861,14 +862,14 @@ extension BrowserInjectedScripts {
                 }
 
                 function scheduleScan() {
-                    if (listenersTornDown || scanScheduled || document.hidden) return;
+                    if (listenersTornDown || scanScheduled || (document.hidden && !initialPass)) return;
                     scanScheduled = true;
                     const now = performance.now();
                     const cadence = cursor ? 0 : (now - startPerfAt < 3000 ? 50 : 200);
                     const wait = Math.max(cadence, 125 - (now - lastScrollAt));
                     const exec = function() {
                         scanScheduled = false;
-                        if (listenersTornDown || document.hidden) return;
+                        if (listenersTornDown || (document.hidden && !initialPass)) return;
                         if (performance.now() - lastScrollAt < 120) { scheduleScan(); return; }
                         const newBatch = !cursor;
                         if (newBatch) cursor = candidates(changes.take().roots, genericSettled);
@@ -877,7 +878,10 @@ extension BrowserInjectedScripts {
                         if (cursor || changes.pending()) scheduleScan();
                         else if (draining) teardownProceduralListeners(false);
                     };
-                    if (wait > 0) {
+                    if (initialPass) {
+                        // The first document must finish filtering even before WebKit presents its first frame.
+                        scanTimer = setTimeout(exec, Math.max(8, wait));
+                    } else if (wait > 0) {
                         scanTimer = setTimeout(function() { requestAnimationFrame(exec); }, wait);
                     } else {
                         requestAnimationFrame(exec);

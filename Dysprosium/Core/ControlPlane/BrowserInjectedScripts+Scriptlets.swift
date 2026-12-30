@@ -1294,12 +1294,12 @@ extension BrowserInjectedScripts {
                             } catch (_) {}
                         }
                     }
-                    let cursor = null;
+                    let cursor = null, initialPass = false;
                     function runSlice() {
                         const deadline = performance.now() + 2;
                         do {
                             const item = cursor.next();
-                            if (item.done) { cursor = null; break; }
+                            if (item.done) { cursor = null; initialPass = false; break; }
                             if (!item.value) continue;
                             const [el, task] = item.value;
                             if (el.isConnected) {
@@ -1310,7 +1310,7 @@ extension BrowserInjectedScripts {
                     }
                     function flush() {
                         scheduled = false;
-                        if (doc.hidden) return;
+                        if (doc.hidden && !initialPass) return;
                         if (performance.now() - lastScroll < 100) { schedule(); return; }
                         if (!cursor) {
                             if (!contextDirty && !changes.pending()) return;
@@ -1320,16 +1320,20 @@ extension BrowserInjectedScripts {
                         runSlice();
                     }
                     function schedule() {
-                        if (scheduled || doc.hidden) return;
+                        if (scheduled || (doc.hidden && !initialPass)) return;
                         scheduled = true;
                         const delay = Math.max(cursor ? 0 : 50, 105 - (performance.now() - lastScroll));
-                        if (delay > 0) root.setTimeout(function() { root.requestAnimationFrame(flush); }, delay);
+                        // WebKit can withhold animation frames before a view is attached. Finish
+                        // the finite initial scan even then, leaving later mutations suspended.
+                        if (initialPass) root.setTimeout(flush, Math.max(8, delay));
+                        else if (delay > 0) root.setTimeout(function() { root.requestAnimationFrame(flush); }, delay);
                         else root.requestAnimationFrame(flush);
                     }
                     // Keep document-start protection synchronous. A large page resumes on a later frame.
                     function initialScrub() {
                         changes.take();
                         contextDirty = false;
+                        initialPass = true;
                         cursor = matches({ roots: [doc], elements: [] });
                         runSlice();
                     }
