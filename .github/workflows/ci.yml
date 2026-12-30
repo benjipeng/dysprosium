@@ -44,7 +44,7 @@ jobs:
               ]
           )
           ''')
-          for module, rev in [('Baseline','979b9b22ebe6c23844a91457ccfd96b5f9ebe194'), ('Dysprosium','HEAD^')]:
+          for module, rev in [('Baseline','979b9b22ebe6c23844a91457ccfd96b5f9ebe194'), ('Dysprosium','76abc8d60b26f244aa1895702988c557df7e5aca')]:
               print(module,git('rev-parse',rev))
               target=base/'Sources'/module
               target.mkdir(parents=True)
@@ -75,6 +75,16 @@ jobs:
                       window.orderOut(nil)
                   }
           '''+swift[j:]
+              # The SwiftPM host has no normal AppKit display loop. Give both worlds the
+              # same foreground clock. Only DOM query counts and the filtered result are compared.
+              swift=swift.replace('            const query = Document.prototype.querySelectorAll;', '''            const nativeHidden = document.hidden;
+                      Object.defineProperty(document, 'hidden', {configurable: true, get: () => false});
+                      window.requestAnimationFrame = fn => setTimeout(() => fn(performance.now()), 16);
+                      window.feedInitialVisibility = nativeHidden;
+                      const query = Document.prototype.querySelectorAll;''')
+              swift=swift.replace('        XCTFail("Feed did not reach', '''        let details = try? await web.evaluateJavaScript("JSON.stringify({hidden:window.feedInitialVisibility,visibility:document.visibilityState,ready:document.readyState,completed:window.feedComplete,first:document.getElementById('first')?.style.display,inert:document.getElementById('reused')?.hasAttribute('inert'),shadow:document.getElementById('stable-11')?.shadowRoot?.childElementCount,cards:document.getElementsByClassName('card').length})")
+                  print("WebKit condition diagnostics", details as Any)
+                  XCTFail("Feed did not reach''')
               swift=swift.replace('print("Scrolling feed','print("'+module+' scrolling feed')
               if module == 'Baseline':
                   # The reference measures the old behaviour. Only the candidate must meet the new work limits.
