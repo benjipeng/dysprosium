@@ -255,6 +255,7 @@ final class NativePDFTabTests: XCTestCase {
             isTemporaryPreviewFile: true,
             sourceURLOverride: URL(string: "https://example.org/papers/optics-paper.pdf")!
         )
+        XCTAssertNil(session.webViewForViewport, "Opening a document must not start a blank web view")
 
         // Wait briefly for off-main PDF parsing
         let deadline = ContinuousClock.now + .seconds(3)
@@ -263,6 +264,15 @@ final class NativePDFTabTests: XCTestCase {
         }
 
         let activePDF = try XCTUnwrap(session.activePDF)
+        XCTAssertFalse(session.hasLiveWebView)
+        XCTAssertNil(session.previewSnapshot, "The reader does not need an overview thumbnail to open")
+        session.capturePreviewSnapshot()
+        let previewDeadline = ContinuousClock.now + .seconds(3)
+        while session.previewSnapshot == nil && ContinuousClock.now < previewDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertNotNil(session.previewSnapshot)
+        XCTAssertFalse(session.hasLiveWebView)
         XCTAssertEqual(activePDF.pageCount, 4)
         XCTAssertEqual(activePDF.displayTitle, "Lanthanide Optics Handbook")
         XCTAssertEqual(activePDF.outlineNodes.count, 4)

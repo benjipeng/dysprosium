@@ -506,7 +506,7 @@ struct CleanroomBrowserWorkspaceView: View {
                     .accessibilityIdentifier("native-pdf-viewport")
                 } else {
                     NativeWebKitHost(
-                        webView: isStartPageVisible ? session.liveWebViewIfLoaded : session.webView,
+                        webView: session.webViewForViewport,
                         desiredTopOverlayHeight: measuredTopOverlayHeight,
                         collapseModel: chromeCollapse,
                         allowScrollCollapse: allowScrollCollapse && session.activePDF == nil,
@@ -774,7 +774,7 @@ struct CleanroomBrowserWorkspaceView: View {
                         .accessibilityIdentifier("native-pdf-viewport")
                     } else {
                         NativeWebKitHost(
-                            webView: isStartPageVisible ? session.liveWebViewIfLoaded : session.webView,
+                            webView: session.webViewForViewport,
                             desiredTopOverlayHeight: 0,
                             collapseModel: chromeCollapse,
                             allowScrollCollapse: false,

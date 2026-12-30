@@ -459,6 +459,7 @@ final class NativePDFHostController: UIViewController, PDFViewDelegate {
     private var lastCommandSequence: Int = 0
     private var lastHighlightedSelectionCount: Int = 0
     private var didInitialAutoScale: Bool = false
+    private var pendingLayoutPage: PDFPage?
     private var isTopInsetFlooredByScroll: Bool = false
 
     weak var pdfDoc: PDFTabDocument?
@@ -538,6 +539,12 @@ final class NativePDFHostController: UIViewController, PDFViewDelegate {
             pdfView.autoScales = true
             pdfView.scaleFactor = pdfView.scaleFactorForSizeToFit
         }
+        // The layout can switch to a spread while PDFKit still has the outer screen's bounds.
+        if let page = pendingLayoutPage, pdfView.bounds.width > 40, pdfView.bounds.height > 40 {
+            pendingLayoutPage = nil
+            let crop = page.bounds(for: .cropBox)
+            pdfView.go(to: PDFDestination(page: page, at: CGPoint(x: crop.minX, y: crop.maxY)))
+        }
     }
 
     override func viewSafeAreaInsetsDidChange() {
@@ -596,6 +603,7 @@ final class NativePDFHostController: UIViewController, PDFViewDelegate {
         }
 
         if isNewDocument {
+            pendingLayoutPage = nil
             attachedPDFDocID = pdfDoc.id
             lastAppliedAppearance = appearanceMode
             lastAppliedLayout = layoutConfig
@@ -618,15 +626,10 @@ final class NativePDFHostController: UIViewController, PDFViewDelegate {
         } else {
             if layoutChanged {
                 lastAppliedLayout = layoutConfig
-                let anchorPage = pdfView.currentPage
+                pendingLayoutPage = pendingLayoutPage ?? pdfView.currentPage
                 applyLayoutConfig(layoutConfig)
                 pdfView.autoScales = true
-                if pdfView.bounds.width > 40 {
-                    pdfView.scaleFactor = pdfView.scaleFactorForSizeToFit
-                }
-                if let anchorPage {
-                    pdfView.go(to: anchorPage)
-                }
+                view.setNeedsLayout()
             }
 
             if appearanceChanged {
@@ -651,6 +654,7 @@ final class NativePDFHostController: UIViewController, PDFViewDelegate {
         if pdfDoc.commandSequence != lastCommandSequence {
             lastCommandSequence = pdfDoc.commandSequence
             if let cmd = pdfDoc.pendingCommand {
+                pendingLayoutPage = nil
                 executeCommand(cmd, on: pdfDoc)
             }
         }
@@ -790,7 +794,7 @@ final class NativePDFHostController: UIViewController, PDFViewDelegate {
     }
 
     private func syncCurrentPageIndex() {
-        guard let pdfDoc,
+        guard pendingLayoutPage == nil, let pdfDoc,
               let page = pdfView.currentPage else { return }
         let idx = pdfDoc.document.index(for: page)
         if idx != NSNotFound, idx >= 0, pdfDoc.currentPageIndex != idx {

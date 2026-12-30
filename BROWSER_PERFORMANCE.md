@@ -1,25 +1,29 @@
 # Browser performance review
 
-This is a source review of opening files, navigating webpages and switching tabs. It identifies work the app schedules and the order in which it happens. A possible delay or race below is a hypothesis unless the control flow itself establishes it. The source alone cannot establish frame rates, device timings or SSD wear.
+## Scrolling complex webpages
 
-The iOS and iPadOS app and the Mac Catalyst app share the browser store, per-tab session and document reader. The [Mac workspace](Dysprosium/Views/MacDesktopWorkspaceView.swift) adds a desktop tab strip and keeps the browser mounted when changing workspaces. A workspace switch, an already loaded tab and a restored tab exercise different paths.
+A feed can reuse existing cards, append several subtrees, load images and update encapsulated components during a single gesture. A static article exercises WebKit scrolling but misses much of that work. Separate the site's own layout and painting from the app's injected scripts and native address bar.
 
-## What to investigate first
+| Source | Work during scrolling and after a pause |
+| --- | --- |
+| [Attribute and class scriptlets](Dysprosium/Core/ControlPlane/BrowserInjectedScripts+Scriptlets.swift) | When host rules require them, observe additions and relevant attribute changes. Match simple selectors on changed elements or subtrees. Keep document matching for selectors with contextual dependencies. |
+| [Procedural ad filtering](Dysprosium/Core/ControlPlane/BrowserInjectedScripts+Cosmetics.swift) | Record mutations during scrolling. After a quiet period, resume the rule and candidate iterator across frames. Read styles before the corresponding batch of writes. A delayed click check no longer triggers a full cosmetic scan. |
+| [Mutation batches](Dysprosium/Core/ControlPlane/BrowserInjectedScripts+DOMWork.swift) | Drop disconnected roots and nested duplicates. If a batch exceeds 512 pending entries, retain a document recovery pass instead of pinning an unbounded number of detached nodes. |
+| Shadow DOM removal rules | Queue the component whose shadow tree changed. Previously, a mutation in one component caused selector queries in all tracked roots. |
+| [Dark Reader integration](Dysprosium/Core/ControlPlane/DarkReaderEngine.swift) | Pause the app's gradient, logo and header refinement while scrolling. A newer configuration cancels outstanding refinement. The bundled Dark Reader engine retains its own observers. |
+| [Native WebKit host](Dysprosium/Views/Browser/NativeWebKitHost.swift) | Keep viewport insets synchronized with the gesture. Coalesce pending address bar progress updates before publishing to SwiftUI. Mac Catalyst disables this collapsing bar. |
 
-| Priority | Interaction | Work established by the source | Observable consequence to check |
-| --- | --- | --- | --- |
-| 1 | Open a local PDF | The view can create a web view while PDFKit is loading. Publishing the document waits for a thumbnail. | Extra live web views, slower first page, earlier eviction of other tabs |
-| 1 | Restore a saved tab | The main actor can wait for a database lock and copy a saved navigation state. | A pause before the page starts loading |
-| 1 | Navigate again during cold startup | A delayed load checks the web view identity but can miss a newer navigation in the same view. | An older URL starts after a newer request |
-| 2 | Open a file from a provider | Access and copying happen before the asynchronous document parse. | Unresponsive controls while a provider fetches the file |
-| 2 | Switch live tabs or open the overview | The store assembles tab records before coalescing writes. PDF preview requests can repeat. | Work grows with the open tab count or page complexity |
-| 2 | Open an unfamiliar site | A script cache miss can build and encode matched rules on the main actor. | Higher cost on the first navigation to a new rule set |
+The JavaScript scheduling budget is cooperative. Individual selector queries, layout calculations and writes can exceed it. A time slice is not a frame-rate guarantee. WebKit's native network rules, site-specific exclusions and privacy settings remain in force.
+
+[ScrollingFeedTests](DysprosiumTests/ScrollingFeedTests.swift) runs an offline feed in a visible WKWebView. It adds 96 cards in batches, reuses an existing card and changes one of 12 shadow trees. It checks that sponsored content is hidden, 64 regular stories stay visible, and the relevant card selectors do not re-query the entire document or unrelated components. These assertions measure work and correctness. They do not measure touch-to-display latency or real-site frame rates.
 
 ## Files and display
 
-**Unnecessary WebKit allocation.** [LibraryVaultView.openEntry](Dysprosium/Views/LibraryVaultView.swift) routes PDFs to the browser, playable media to AVKit and other files to Quick Look. [CleanroomWebKitSession.openLocalPDF](Dysprosium/Core/ControlPlane/CleanroomWebKitSession.swift) sets the URL and loading flags before the reader has a document. In both branches of [BrowserWorkspaceView](Dysprosium/Views/Browser/BrowserWorkspaceView.swift), the start page is then hidden and the PDF host cannot mount yet. Reading `session.webView` calls `ensureWebView()`. A fresh local document can therefore allocate a web view even when there is no referring webpage. A locked document also takes the fallback branch. The appropriate invariant is zero new web views for a local PDF, with an existing referring view preserved for Back.
+[LibraryVaultView.openEntry](Dysprosium/Views/LibraryVaultView.swift) routes PDFs to the browser, playable media to AVKit and other files to Quick Look. [CleanroomWebKitSession](Dysprosium/Core/ControlPlane/CleanroomWebKitSession.swift) keeps existing referring pages available for Back while a local PDF opens without allocating a blank web view. Tab previews are generated on demand and reused for the same document, page and appearance.
 
-**First-page dependencies.** The detached parsing task in `openLocalPDF` returns the document, byte count, outline and a rendered page-zero preview together. The view cannot show the document until all four are ready. A tab departure calls `capturePreviewSnapshot()` again. [BrowserTabsSheet](Dysprosium/Views/Browser/BrowserTabsSheet.swift) also requests a preview on appearance. The PDF branch lacks the web branch's in-flight check. The first page can be independent of preview work. Any future reuse needs a document, page and appearance key, plus invalidation on teardown and memory pressure.
+[NativePDFHostController](Dysprosium/Views/Browser/NativePDFTabView.swift) restores the current page after laying out a changed spread. Check cover, middle and last pages across a real Duo fold transition. A user navigation or a new document supersedes a pending layout anchor.
+
+## Remaining risks
 
 **External files.** [CleanroomBrowserStore.openLocalPDFTab](Dysprosium/Core/ControlPlane/CleanroomBrowserStore.swift) calls `copyItem` on the main actor for external files outside the vault. A local APFS copy gives little information about iCloud or another provider. Any asynchronous handoff must retain security-scoped access until the read completes and clean up only the owned temporary copy. Also check reload of an external preview. `reloadCurrentContent()` passes the existing temporary path back to `openLocalPDF`, whose dismissal schedules removal of that path before parsing finishes.
 

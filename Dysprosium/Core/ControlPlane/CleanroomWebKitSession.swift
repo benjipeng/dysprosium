@@ -751,6 +751,15 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
         backingWebView
     }
 
+    /// A local document can be loading or waiting for a password without owning a web view.
+    /// An existing referring webpage stays available for Back.
+    var webViewForViewport: WKWebView? {
+        if isLoadingInlinePDF || isViewingPDF || (currentURLString.isEmpty && !isLoading) {
+            return backingWebView
+        }
+        return ensureWebView()
+    }
+
     /// True if this tab must never be hibernated under normal LRU / idle sweeps
     /// due to pin state, active audible media/PiP, capture, downloads, probing, or auditing.
     public var isExemptFromHibernation: Bool {
@@ -1040,6 +1049,12 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
     @ObservationIgnored private var interactionStateRestoreGeneration: UInt64 = 0
     @ObservationIgnored private var isPendingAsyncInteractionStateRestore: Bool = false
     @ObservationIgnored private var isCapturingSnapshot: Bool = false
+    private struct PDFPreviewKey: Equatable {
+        let documentID: UUID
+        let pageIndex: Int
+        let appearance: PDFAppearanceMode
+    }
+    @ObservationIgnored private var pdfPreviewKey: PDFPreviewKey?
     private var needsSettingsSyncOnActivate: Bool = false
     @ObservationIgnored private var lastOpenTabTimestamp: ContinuousClock.Instant?
     private struct PendingInlinePDFCapture {
@@ -1734,13 +1749,12 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
         let appearance = PDFAppearanceMode.persistedCurrent
 
         Task { @MainActor [weak self] in
-            let parsed = await Task.detached(priority: .userInitiated) { () -> (PDFTransferBox<ThemedPDFDocument>, Int64, [PDFOutlineNode], UIImage?)? in
+            let parsed = await Task.detached(priority: .userInitiated) { () -> (PDFTransferBox<ThemedPDFDocument>, Int64, [PDFOutlineNode])? in
                 guard let doc = ThemedPDFDocument(url: fileURL) else { return nil }
                 doc.appearanceMode = appearance
                 let size = (try? FileManager.default.attributesOfItem(atPath: fileURL.path)[.size] as? NSNumber)?.int64Value ?? 0
                 let outline = doc.isLocked ? [] : doc.extractOutlineNodes()
-                let thumb: UIImage? = doc.renderThemedThumbnail(pageIndex: 0, maxDimension: 300)
-                return (PDFTransferBox(doc), size, outline, thumb)
+                return (PDFTransferBox(doc), size, outline)
             }.value
 
             guard let self, self.inlinePDFGeneration == gen else {
@@ -1754,7 +1768,7 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
             self.isLoadingInlinePDF = false
             self.estimatedProgress = 1.0
 
-            guard let (docBox, byteCount, outline, thumb) = parsed else {
+            guard let (docBox, byteCount, outline) = parsed else {
                 if isTemporaryPreviewFile {
                     try? FileManager.default.removeItem(at: fileURL)
                 }
@@ -1786,9 +1800,8 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
             self.currentURLString = sourceURL.absoluteString
             self.pageTitle = pdfTabDoc.displayTitle
             self.isSecureConnection = (sourceURL.scheme?.lowercased() == "https")
-            if let thumb {
-                self.previewSnapshot = thumb
-            }
+            // Render a preview only on departure or when opening the tab overview.
+            self.previewSnapshot = nil
             self.syncEffectiveNavigationState()
 
             if !self.isPrivate,
@@ -1852,6 +1865,7 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
         guard let existing = activePDF else { return }
         activePDF = nil
         existing.dismissSearch()
+        purgePreviewSnapshotForMemoryRelief()
         existing.cleanupTemporaryFileIfNeeded()
 
         if restoreUnderlyingWebMetadata, let wv = backingWebView {
@@ -2826,6 +2840,7 @@ public final class CleanroomWebKitSession: NSObject, Identifiable {
 
     /// Releases cached preview bitmap under iOS memory pressure for inactive tabs.
     public func purgePreviewSnapshotForMemoryRelief() {
+        pdfPreviewKey = nil
         previewSnapshot = nil
     }
 
@@ -3651,20 +3666,31 @@ extension CleanroomWebKitSession: WKNavigationDelegate, WKUIDelegate, WKDownload
 
     public func capturePreviewSnapshot() {
         if let pdf = activePDF {
-            let pageIdx = pdf.currentPageIndex
+            guard !pdf.isLocked else { return }
+            let key = PDFPreviewKey(
+                documentID: pdf.id,
+                pageIndex: pdf.currentPageIndex,
+                appearance: pdf.document.appearanceMode
+            )
+            guard pdfPreviewKey != key else { return }
+            pdfPreviewKey = key
             let docBox = PDFTransferBox(pdf.document)
-            let tabDocID = pdf.id
             Task { @MainActor [weak self] in
-                let img = await Task.detached(priority: .userInitiated) { () -> UIImage? in
-                    let doc = docBox.value
-                    return doc.renderThemedThumbnail(pageIndex: pageIdx, maxDimension: 340)
-                        ?? doc.renderThemedThumbnail(pageIndex: 0, maxDimension: 340)
+                let image = await Task.detached(priority: .utility) {
+                    docBox.value.renderThemedThumbnail(pageIndex: key.pageIndex, maxDimension: 340)
                 }.value
-                guard let self, self.activePDF?.id == tabDocID, let img else { return }
-                self.previewSnapshot = img
+                guard let self, self.pdfPreviewKey == key else { return }
+                guard let active = self.activePDF, active.id == key.documentID,
+                      active.currentPageIndex == key.pageIndex,
+                      active.document.appearanceMode == key.appearance, let image else {
+                    self.pdfPreviewKey = nil
+                    return
+                }
+                self.previewSnapshot = image
             }
             return
         }
+        guard !isLoadingInlinePDF else { return }
         guard !currentURLString.isEmpty else {
             previewSnapshot = nil
             return
@@ -3680,7 +3706,8 @@ extension CleanroomWebKitSession: WKNavigationDelegate, WKUIDelegate, WKDownload
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.isCapturingSnapshot = false
-                guard let image, !self.currentURLString.isEmpty else { return }
+                guard let image, !self.currentURLString.isEmpty,
+                      self.activePDF == nil, !self.isLoadingInlinePDF else { return }
                 self.previewSnapshot = image
             }
         }
