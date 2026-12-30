@@ -588,6 +588,53 @@ final class CustomSaveFolderAndTabsTests: XCTestCase {
 
     #if targetEnvironment(macCatalyst)
     @MainActor
+    func testMacTabDragReordersBothEndsAndKeepsItsOrigin() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = CleanroomBrowserStore(customStateDirectory: directory)
+        let a = store.activeTabID
+        store.openNewTab(isPrivate: false, activate: false)
+        let b = try XCTUnwrap(store.activeProfileTabs.last?.id)
+
+        for stride: CGFloat in [89, 177] {
+            var drag = MacTabDrag(tabID: a, startIndex: 0)
+            func move(_ delta: CGFloat) throws {
+                let target = try XCTUnwrap(drag.update(translation: delta, stride: stride, tabs: store.activeProfileTabs))
+                XCTAssertTrue(store.moveTab(id: a, toSlotOf: target))
+            }
+
+            XCTAssertNil(drag.update(translation: stride * 0.49, stride: stride, tabs: store.activeProfileTabs))
+            try move(stride * 0.51)
+            XCTAssertEqual(store.activeProfileTabs.map(\.id), [b, a])
+            XCTAssertEqual(drag.offset, -stride * 0.49, accuracy: 0.01)
+            XCTAssertNil(drag.update(translation: stride * 3, stride: stride, tabs: store.activeProfileTabs))
+            XCTAssertEqual(drag.offset, 0)
+            try move(stride * 0.2)
+            XCTAssertEqual(store.activeProfileTabs.map(\.id), [a, b])
+
+            try move(stride)
+            drag = MacTabDrag(tabID: a, startIndex: 1)
+            try move(-stride)
+            XCTAssertEqual(store.activeProfileTabs.map(\.id), [a, b])
+            XCTAssertEqual(store.activeTabID, a)
+        }
+
+        store.openNewTab(isPrivate: false, activate: false)
+        let c = try XCTUnwrap(store.activeProfileTabs.last?.id)
+        var fast = MacTabDrag(tabID: a, startIndex: 0)
+        let target = try XCTUnwrap(fast.update(translation: 400, stride: 89, tabs: store.activeProfileTabs))
+        XCTAssertEqual(target, c)
+        XCTAssertTrue(store.moveTab(id: a, toSlotOf: target))
+        XCTAssertEqual(store.activeProfileTabs.map(\.id), [b, c, a])
+        XCTAssertTrue(store.setTabPinned(id: b, pinned: true))
+        XCTAssertEqual(fast.update(translation: -400, stride: 89, tabs: store.activeProfileTabs), c)
+        var pinned = MacTabDrag(tabID: b, startIndex: 0)
+        XCTAssertNil(pinned.update(translation: 400, stride: 89, tabs: store.activeProfileTabs))
+        XCTAssertEqual(pinned.offset, 0)
+    }
+
+    @MainActor
     func testMacTitlebarTabStripVisibilityFullWidthAndMenuCommands() async throws {
         // 1. Verify UIApplication (always in the Mac Catalyst responder chain) responds to all menu commands.
         XCTAssertTrue(UIApplication.shared.responds(to: #selector(UIApplication.dysprosiumHandleNewTabCommand(_:))))

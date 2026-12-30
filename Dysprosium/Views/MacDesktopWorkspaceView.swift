@@ -356,18 +356,48 @@ final class MacTitlebarHostModel {
 
 // MARK: - Titlebar-Hosted Horizontal Browser Tab Strip (`NSToolbar` + `NSUIViewToolbarItem`)
 
+/// Keep the gesture's origin fixed even as the store moves the dragged tab between slots.
+@MainActor
+struct MacTabDrag {
+    let tabID: UUID
+    private let startIndex: Int
+    private(set) var offset: CGFloat = 0
+
+    init(tabID: UUID, startIndex: Int) {
+        self.tabID = tabID
+        self.startIndex = startIndex
+    }
+
+    /// Use the same clamped position for the visual offset and the drop target. Crossing
+    /// halfway to the next slot changes the order, including at either end of the strip.
+    mutating func update(
+        translation: CGFloat,
+        stride: CGFloat,
+        tabs: [CleanroomWebKitSession]
+    ) -> UUID? {
+        guard stride > 0, translation.isFinite,
+              let current = tabs.firstIndex(where: { $0.id == tabID }) else { return nil }
+        let pinned = tabs[current].isPinned
+        let first = tabs.firstIndex { $0.isPinned == pinned } ?? current
+        let last = tabs.lastIndex { $0.isPinned == pinned } ?? current
+        let distance = min(max(translation, CGFloat(first - startIndex) * stride),
+                           CGFloat(last - startIndex) * stride)
+        let destination = startIndex + Int((distance / stride).rounded())
+        offset = distance + CGFloat(startIndex - destination) * stride
+        return destination == current ? nil : tabs[destination].id
+    }
+}
+
 struct MacTitlebarTabStripContent: View {
     @Environment(\.scenePhase) private var scenePhase
     @Bindable var model: MacTitlebarHostModel
 
     @State private var measuredLeadingPillWidth: CGFloat = 0
-    @State private var draggingTabID: UUID?
-    @State private var dragStartMinX: CGFloat = 0
-    @State private var dragPointerDeltaX: CGFloat = 0
+    @State private var drag: MacTabDrag?
     @GestureState private var activeDragGestureTabID: UUID? = nil
 
     private var effectiveDraggingTabID: UUID? {
-        activeDragGestureTabID != nil ? draggingTabID : nil
+        activeDragGestureTabID == drag?.tabID ? drag?.tabID : nil
     }
 
     private let tabSpacing: CGFloat = 5
@@ -425,87 +455,35 @@ struct MacTitlebarTabStripContent: View {
         )
     }
 
-    private func dragPartitionBounds(
-        for tab: CleanroomWebKitSession,
-        in currentTabs: [CleanroomWebKitSession],
-        stride: CGFloat
-    ) -> (minX: CGFloat, maxX: CGFloat) {
-        let pinned = tab.isPinned
-        let minIdx = currentTabs.firstIndex { $0.isPinned == pinned } ?? 0
-        let maxIdx = currentTabs.lastIndex { $0.isPinned == pinned } ?? max(0, currentTabs.count - 1)
-        return (CGFloat(minIdx) * stride, CGFloat(maxIdx) * stride)
-    }
-
-    private func activeDragOffset(for tabID: UUID, in currentTabs: [CleanroomWebKitSession], tabWidth: CGFloat) -> CGFloat {
-        guard effectiveDraggingTabID == tabID,
-              let currentIndex = currentTabs.firstIndex(where: { $0.id == tabID }) else {
-            return 0
-        }
-        let stride = tabWidth + tabSpacing
-        let bounds = dragPartitionBounds(for: currentTabs[currentIndex], in: currentTabs, stride: stride)
-        let desiredMinX = min(max(bounds.minX, dragStartMinX + dragPointerDeltaX), bounds.maxX)
-        return desiredMinX - CGFloat(currentIndex) * stride
-    }
-
     private func handleTabDragChanged(tabID: UUID, value: DragGesture.Value, tabWidth: CGFloat) {
-        let currentTabs = scopedTabs(for: activeSession)
-        guard currentTabs.count > 1,
-              let currentIndex = currentTabs.firstIndex(where: { $0.id == tabID }) else {
-            return
-        }
-        let stride = tabWidth + tabSpacing
+        let tabs = scopedTabs(for: activeSession)
+        guard tabs.count > 1 else { return }
 
-        if draggingTabID != tabID {
-            draggingTabID = tabID
-            dragStartMinX = CGFloat(currentIndex) * stride
-            dragPointerDeltaX = value.location.x - value.startLocation.x
-            if activeSession.id != tabID {
+        var gesture: MacTabDrag
+        if let drag, drag.tabID == tabID {
+            gesture = drag
+        } else {
+            guard let index = tabs.firstIndex(where: { $0.id == tabID }) else { return }
+            gesture = MacTabDrag(tabID: tabID, startIndex: index)
+            if browserStore.activeTabID != tabID {
                 browserStore.switchToTab(id: tabID)
             }
             model.onSelectWorkspaceTab(.browser)
-        } else {
-            dragPointerDeltaX = value.location.x - value.startLocation.x
         }
 
-        let bounds = dragPartitionBounds(for: currentTabs[currentIndex], in: currentTabs, stride: stride)
-        let visualMinX = min(max(bounds.minX, dragStartMinX + dragPointerDeltaX), bounds.maxX)
-        let visualMidX = visualMinX + tabWidth * 0.5
-
-        if currentIndex + 1 < currentTabs.count {
-            let rightSlotMinX = CGFloat(currentIndex + 1) * stride
-            if visualMidX > rightSlotMinX + tabWidth * 0.55 {
-                let rightTab = currentTabs[currentIndex + 1]
-                withAnimation(.interactiveSpring(response: 0.20, dampingFraction: 0.86)) {
-                    _ = browserStore.moveTab(id: tabID, toSlotOf: rightTab.id)
-                }
-                return
-            }
-        }
-
-        if currentIndex > 0 {
-            let leftSlotMinX = CGFloat(currentIndex - 1) * stride
-            if visualMidX < leftSlotMinX + tabWidth * 0.45 {
-                let leftTab = currentTabs[currentIndex - 1]
-                withAnimation(.interactiveSpring(response: 0.20, dampingFraction: 0.86)) {
-                    _ = browserStore.moveTab(id: tabID, toSlotOf: leftTab.id)
-                }
-                return
+        let target = gesture.update(translation: value.translation.width, stride: tabWidth + tabSpacing, tabs: tabs)
+        drag = gesture
+        if let target {
+            withAnimation(.interactiveSpring(response: 0.20, dampingFraction: 0.86)) {
+                _ = browserStore.moveTab(id: tabID, toSlotOf: target)
             }
         }
     }
 
     private func resetTabDragState(animated: Bool) {
-        guard draggingTabID != nil || dragPointerDeltaX != 0 || dragStartMinX != 0 else { return }
-        if animated {
-            withAnimation(.interactiveSpring(response: 0.22, dampingFraction: 0.88)) {
-                draggingTabID = nil
-                dragPointerDeltaX = 0
-                dragStartMinX = 0
-            }
-        } else {
-            draggingTabID = nil
-            dragPointerDeltaX = 0
-            dragStartMinX = 0
+        guard drag != nil else { return }
+        withAnimation(animated ? .interactiveSpring(response: 0.22, dampingFraction: 0.88) : nil) {
+            drag = nil
         }
     }
 
@@ -559,7 +537,7 @@ struct MacTitlebarTabStripContent: View {
                 radius: isDragging ? 6 : 0,
                 y: isDragging ? 2 : 0
             )
-            .offset(x: isDragging ? activeDragOffset(for: tab.id, in: tabs, tabWidth: tabWidth) : 0)
+            .offset(x: isDragging ? (drag?.offset ?? 0) : 0)
             .zIndex(isDragging ? 20 : 0)
             .highPriorityGesture(
                 DragGesture(minimumDistance: 5, coordinateSpace: .named("macTabStrip"))
@@ -569,7 +547,11 @@ struct MacTitlebarTabStripContent: View {
                     .onChanged { value in
                         handleTabDragChanged(tabID: tab.id, value: value, tabWidth: tabWidth)
                     }
-                    .onEnded { _ in
+                    .onEnded { value in
+                        // The final pointer sample can cross a slot boundary after the last change.
+                        if drag?.tabID == tab.id {
+                            handleTabDragChanged(tabID: tab.id, value: value, tabWidth: tabWidth)
+                        }
                         resetTabDragState(animated: true)
                     },
                 isEnabled: tabCount > 1
@@ -703,12 +685,12 @@ struct MacTitlebarTabStripContent: View {
             model.onStripLayoutChanged?(layout.desiredStripWidth, layout.needsScroll)
         }
         .onChange(of: tabs.map(\.id)) { _, validIDs in
-            if validIDs.count <= 1 || (draggingTabID.map { !validIDs.contains($0) } ?? false) {
+            if validIDs.count <= 1 || (drag.map { !validIDs.contains($0.tabID) } ?? false) {
                 resetTabDragState(animated: false)
             }
         }
         .onChange(of: activeDragGestureTabID) { _, activeID in
-            if activeID == nil && draggingTabID != nil {
+            if activeID == nil && drag != nil {
                 resetTabDragState(animated: true)
             }
         }
