@@ -65,6 +65,7 @@ runs:
           -scheme "$SCHEME" \
           -destination "platform=iOS Simulator,id=${SIM_UDID}" \
           -derivedDataPath "$DERIVED_DATA_PATH" \
+          COMPILER_INDEX_STORE_ENABLE=NO \
           CODE_SIGNING_ALLOWED=NO
 
     - name: Shut down Simulator

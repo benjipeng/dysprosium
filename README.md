@@ -97,42 +97,56 @@ xattr -cr /Applications/Dysprosium.app
 - macOS with **Xcode 27.2** (iOS `27.2` and macOS `27.2` SDKs)
 - Swift `6.0`
 
+### Local builds and caches
+
+Both release scripts run without an iOS Simulator. Keep DerivedData between runs so Xcode can reuse SDK modules and unchanged build products. On a fresh checkout the scripts store generated apps under `Build.noindex/` to keep them out of Spotlight. Relative links preserve the familiar `DerivedData`, `DerivedData-MacCatalyst` and `build-maccatalyst` paths. Existing directories are reused in place. Set `DERIVED_DATA_PATH` to use a different cache.
+
+The command-line builds and CI tests disable the compiler index store. Xcode retains its normal indexing settings for editing. An iOS archive can still recompile the app even when SDK modules are cached.
+
 ### Build Unsigned LiveContainer Release IPA
 
 ```bash
 ./scripts/build_livecontainer_ipa.sh
 ```
 
-The script clears `SDKROOT`, archives `Release` for `generic/platform=iOS`, verifies `vtool -show-build` reports `platform IOS` and `sdk >= 27.2`, confirms `UIDeviceFamily = [1, 2]` with zero macOS entitlements, and writes:
+The script clears `SDKROOT`, archives `Release` for `generic/platform=iOS`, verifies `vtool -show-build` reports `platform IOS` and `sdk >= 27.2`, confirms `UIDeviceFamily = [1, 2]` with zero macOS entitlements, and writes the following files.
 
 - `build/Dysprosium-v<marketing>_b<build>.ipa`
 - `build/Dysprosium-LiveContainer.ipa`
 
+The IPA contains the archived app under `Payload/`. On APFS, the unversioned file starts as a copy-on-write clone of the versioned IPA. Both are independent files. Rebuilding replaces the archive and the current version while preserving older versioned packages and unrelated files.
+
 ### Build Sandboxed macOS Catalyst App
 
 ```bash
-./scripts/build_macos_catalyst.sh --install
+./scripts/build_macos_catalyst.sh
 ```
 
-The script clears `SDKROOT`, builds `Release` for `platform=macOS,variant=Mac Catalyst`, verifies `platform MACCATALYST`, `sdk >= 27.2`, `UIDeviceFamily = [6]`, and all App Sandbox entitlements, and installs `/Applications/Dysprosium.app` (omit `--install` to export into `build-maccatalyst/Dysprosium.app`).
+The script exports `build-maccatalyst/Dysprosium.app` after checking the Catalyst platform, SDK, Mac device family, code signature, and sandbox entitlements. Use `--output-dir <directory>` for a custom export. Only `--install` replaces `/Applications/Dysprosium.app` and closes the installed copy.
 
 ### Run Test Suites (iOS Simulator & Mac Catalyst)
+
+Use the device ID of an available iOS 27.2 simulator for `SIM_UDID`. In the local iOS workspace, `../tools/slim_simulators.py --resolve duo` returns the dual-display simulator ID. Elsewhere use `xcrun simctl list devices available`. Catalyst tests run on the Mac.
 
 ```bash
 unset SDKROOT
 xcodebuild test \
   -project Dysprosium.xcodeproj \
   -scheme Dysprosium \
-  -destination 'platform=iOS Simulator,name=iPhone Duo' \
-  -derivedDataPath DerivedData
+  -destination "platform=iOS Simulator,id=${SIM_UDID:?Set SIM_UDID to an available simulator ID}" \
+  -derivedDataPath Build.noindex/DerivedData \
+  COMPILER_INDEX_STORE_ENABLE=NO
 
 xcodebuild test \
   -project Dysprosium.xcodeproj \
   -scheme Dysprosium \
   -destination 'platform=macOS,variant=Mac Catalyst' \
-  -derivedDataPath DerivedData-MacCatalyst \
+  -derivedDataPath Build.noindex/DerivedData-MacCatalyst \
+  COMPILER_INDEX_STORE_ENABLE=NO \
   CODE_SIGN_IDENTITY="-"
 ```
+
+Keep one foreground test session per simulator. For parallel runs, assign each session its own simulator and result bundle. Build once with `build-for-testing` and use the same compatible `.xctestrun` with `test-without-building` on each destination. Concurrent compilations need separate DerivedData paths. Use an isolated test bundle identifier if the installed app or its state must remain available during testing.
 
 > [!NOTE]
 > **Optional External Frameworks:** Run `./scripts/bootstrap_frameworks.sh` to fetch QuickJS-NG and view drop-in instructions for optional `XCFramework` add-ons (`Python.xcframework`, `SwiftFFmpeg-iOS`, `SwiftCurlCffi-iOS`). Dysprosium compiles and runs its native Swift Range, HLS, and MP4 remux engines out of the box without them.
@@ -141,7 +155,7 @@ xcodebuild test \
 
 ## Architecture & Roadmap
 
-Dysprosium decouples resolution, transport, and remuxing into three isolated planes inside LiveContainer's single host process:
+The iOS, iPadOS and Mac Catalyst builds share the same resolution, transport and remuxing code.
 
 | Plane | Role |
 | --- | --- |

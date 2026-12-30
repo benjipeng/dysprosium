@@ -7,9 +7,11 @@ Frameworks/
 
 # Xcode & build artifacts
 build/
-build-maccatalyst/
-DerivedData/
-DerivedData-*/
+# Local aliases can be directories or links into the unindexed build tree.
+/Build.noindex/
+/build-maccatalyst
+/DerivedData
+/DerivedData-*
 *.ipa
 *.xcarchive
 *.xcuserdata

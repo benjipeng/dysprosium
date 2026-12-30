@@ -1,5 +1,5 @@
-name: Setup Xcode 27.2 & DerivedData Cache
-description: Selects the pinned Xcode toolchain and restores/saves DerivedData & SDK precompiled module caches.
+name: Setup Xcode 27.2 & Module Cache
+description: Selects the pinned Xcode toolchain and caches precompiled modules for the target platform.
 
 inputs:
   xcode-version:
@@ -36,6 +36,7 @@ runs:
         XCODE_VERSION: ${{ inputs.xcode-version }}
       run: |
         set -euo pipefail
+        unset SDKROOT
         XCODE_APP="$(ls -d "/Applications/Xcode_${XCODE_VERSION}"*.app 2>/dev/null | sort -V | tail -n 1 || true)"
         if [ -z "$XCODE_APP" ]; then
           echo "Error: Xcode ${XCODE_VERSION} not found in /Applications" >&2
@@ -52,13 +53,17 @@ runs:
           echo "build=${XCODE_BUILD}"
         } >> "$GITHUB_OUTPUT"
 
-    - name: Cache DerivedData & SDK modules
+    # Fresh checkouts invalidate project intermediates. Reuse the SDK modules
+    # without uploading a new copy of the cache for every source or version edit.
+    - name: Cache precompiled modules
       uses: actions/cache@v5
       with:
         path: |
           ${{ inputs.derived-data-path }}/ModuleCache.noindex
-          ${{ inputs.derived-data-path }}/Build/Intermediates.noindex
-        key: ${{ inputs.cache-prefix }}-${{ steps.xcode.outputs.build }}-${{ hashFiles('Dysprosium/**/*.swift', 'DysprosiumTests/**/*.swift', 'Dysprosium.xcodeproj/**', 'Version.xcconfig') }}
+          ${{ inputs.derived-data-path }}/SDKExplicitPrecompiledModules
+          ${{ inputs.derived-data-path }}/Build/Intermediates.noindex/ExplicitPrecompiledModules
+          ${{ inputs.derived-data-path }}/Build/Intermediates.noindex/SwiftExplicitPrecompiledModules
+        key: ${{ inputs.cache-prefix }}-${{ steps.xcode.outputs.build }}-${{ runner.arch }}-${{ hashFiles('Dysprosium.xcodeproj/project.xcproj') }}
         restore-keys: |
-          ${{ inputs.cache-prefix }}-${{ steps.xcode.outputs.build }}-
-          ${{ inputs.fallback-cache-prefix != '' && format('{0}-{1}-', inputs.fallback-cache-prefix, steps.xcode.outputs.build) || format('{0}-{1}-', inputs.cache-prefix, steps.xcode.outputs.build) }}
+          ${{ inputs.cache-prefix }}-${{ steps.xcode.outputs.build }}-${{ runner.arch }}-
+          ${{ inputs.fallback-cache-prefix || inputs.cache-prefix }}-${{ steps.xcode.outputs.build }}-${{ runner.arch }}-

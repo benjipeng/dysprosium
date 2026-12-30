@@ -3,17 +3,18 @@ set -euo pipefail
 
 # Builds and verifies the sandboxed Optimize-for-Mac (UIDeviceFamily = 6) Release
 # Mac Catalyst bundle, optionally installing it to /Applications/Dysprosium.app
-# while cleaning up temporary DerivedData & LaunchServices registrations.
+# while unregistering build products from LaunchServices.
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
+source "$ROOT_DIR/scripts/local_build_dir.zsh"
 
 # ~/.zshrc exports SDKROOT pointing to MacOSX.sdk, which breaks Xcode destination resolution.
 unset SDKROOT
 
 INSTALL_APP=0
 SIGN_IDENTITY=""
-OUTPUT_DIR="$ROOT_DIR/build-maccatalyst"
+OUTPUT_DIR=""
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -41,19 +42,21 @@ if [ -z "$SIGN_IDENTITY" ]; then
 fi
 
 LSREG="/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister"
-TEMP_DERIVED_DATA="${DERIVED_DATA_PATH:-$(mktemp -d "${TMPDIR:-/tmp}/dysprosium-maccatalyst-dd.XXXXXX")}"
-OWNED_TEMP_DD=0
-if [ -z "${DERIVED_DATA_PATH:-}" ]; then
-  OWNED_TEMP_DD=1
-fi
-mkdir -p "$TEMP_DERIVED_DATA"
-touch "$TEMP_DERIVED_DATA/.metadata_never_index"
+DERIVED_DATA="${DERIVED_DATA_PATH:-$(dysprosium_local_build_dir DerivedData-MacCatalyst)}"
+mkdir -p "$DERIVED_DATA"
+DERIVED_DATA="${DERIVED_DATA:A}"
+BUILT_APP="$DERIVED_DATA/Build/Products/Release-maccatalyst/Dysprosium.app"
+STAGE_DIR=""
 
 cleanup() {
-  "$LSREG" -u "$TEMP_DERIVED_DATA/Build/Products/Release-maccatalyst/Dysprosium.app" 2>/dev/null || true
-  "$LSREG" -u "$TEMP_DERIVED_DATA/Build/Products/Debug-maccatalyst/Dysprosium.app" 2>/dev/null || true
-  if [ "$OWNED_TEMP_DD" -eq 1 ]; then
-    rm -rf "$TEMP_DERIVED_DATA"
+  local product
+  for product in "$BUILT_APP" "$DERIVED_DATA/Build/Products/Debug-maccatalyst/Dysprosium.app"; do
+    if [[ -d "$product" ]]; then
+      "$LSREG" -u "$product" 2>/dev/null || true
+    fi
+  done
+  if [ -n "$STAGE_DIR" ]; then
+    rm -rf "$STAGE_DIR"
   fi
 }
 trap cleanup EXIT
@@ -64,11 +67,11 @@ xcodebuild \
   -scheme Dysprosium \
   -configuration Release \
   -destination 'platform=macOS,variant=Mac Catalyst' \
-  -derivedDataPath "$TEMP_DERIVED_DATA" \
+  -derivedDataPath "$DERIVED_DATA" \
+  COMPILER_INDEX_STORE_ENABLE=NO \
   CODE_SIGN_IDENTITY="$SIGN_IDENTITY" \
   build
 
-BUILT_APP="$TEMP_DERIVED_DATA/Build/Products/Release-maccatalyst/Dysprosium.app"
 if [ ! -d "$BUILT_APP" ]; then
   echo "Error: Missing built Mac Catalyst app at $BUILT_APP" >&2
   exit 1
@@ -112,18 +115,30 @@ echo "OK: Verified MACCATALYST sdk=$BUILT_SDK, UIDeviceFamily=[6], and App Sandb
 
 if [ "$INSTALL_APP" -eq 1 ]; then
   echo "==> Installing to /Applications/Dysprosium.app..."
-  pkill -x Dysprosium 2>/dev/null || true
-  sleep 0.5
+  # A Simulator or XCTest host can have the same process name as the installed app.
+  if pkill -f '^/Applications/Dysprosium\.app/Contents/MacOS/Dysprosium( |$)' 2>/dev/null; then
+    sleep 0.5
+  fi
   rm -rf /Applications/Dysprosium.app
-  ditto "$BUILT_APP" /Applications/Dysprosium.app
+  ditto --clone "$BUILT_APP" /Applications/Dysprosium.app
   codesign --verify --deep --strict /Applications/Dysprosium.app
   "$LSREG" -f /Applications/Dysprosium.app
   echo "OK: Installed /Applications/Dysprosium.app"
 else
-  rm -rf "$OUTPUT_DIR"
+  OUTPUT_DIR="${OUTPUT_DIR:-$(dysprosium_local_build_dir build-maccatalyst)}"
   mkdir -p "$OUTPUT_DIR"
-  touch "$OUTPUT_DIR/.metadata_never_index"
-  ditto "$BUILT_APP" "$OUTPUT_DIR/Dysprosium.app"
+  OUTPUT_DIR="${OUTPUT_DIR:A}"
+  if [[ "$OUTPUT_DIR" -ef /Applications ]]; then
+    echo "Use --install to replace /Applications/Dysprosium.app." >&2
+    exit 2
+  fi
+  # Stage a fresh bundle so removed resources cannot survive a previous export.
+  if [[ ! "$BUILT_APP" -ef "$OUTPUT_DIR/Dysprosium.app" ]]; then
+    STAGE_DIR="$(mktemp -d "$OUTPUT_DIR/.dysprosium-export.XXXXXX")"
+    ditto --clone "$BUILT_APP" "$STAGE_DIR/Dysprosium.app"
+    rm -rf "$OUTPUT_DIR/Dysprosium.app"
+    mv "$STAGE_DIR/Dysprosium.app" "$OUTPUT_DIR/Dysprosium.app"
+  fi
   "$LSREG" -u "$OUTPUT_DIR/Dysprosium.app" 2>/dev/null || true
   echo "OK: Exported verified Mac Catalyst bundle to $OUTPUT_DIR/Dysprosium.app"
 fi

@@ -207,6 +207,7 @@ jobs:
             -configuration Debug \
             -destination 'platform=macOS,variant=Mac Catalyst' \
             -derivedDataPath DerivedData-MacCatalyst \
+            COMPILER_INDEX_STORE_ENABLE=NO \
             CODE_SIGN_IDENTITY="-" \
             test
 
@@ -225,6 +226,7 @@ jobs:
           path: |
             ${{ steps.pkg.outputs.ipa-path }}
             ${{ steps.pkg.outputs.sha256-path }}
+          compression-level: 0
           retention-days: 30
 
       - name: Upload Release macOS Catalyst Artifact
@@ -235,6 +237,7 @@ jobs:
           path: |
             ${{ steps.macpkg.outputs.mac-zip-path }}
             ${{ steps.macpkg.outputs.mac-sha256-path }}
+          compression-level: 0
           retention-days: 30
 
       - name: Publish GitHub Release
