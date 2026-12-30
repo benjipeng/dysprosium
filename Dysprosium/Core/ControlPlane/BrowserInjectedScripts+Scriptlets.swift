@@ -1230,11 +1230,9 @@ extension BrowserInjectedScripts {
 
         if needsDomAttrClass {
             helpers += #"""
+            \#(mutationBatchJS)
                 const domScrubTasks = [];
                 const domSetAttrTasks = [];
-                let domScrubScheduled = false;
-                let domScrubLastRunAt = 0;
-                let domScrubObserverStarted = false;
                 function resolveSetAttrValue(el, attr, rawVal, trusted) {
                     const str = rawVal === undefined || rawVal === null ? '' : String(rawVal);
                     const copyMatch = /^\[([^\]]+)\]$/.exec(str);
@@ -1252,82 +1250,113 @@ extension BrowserInjectedScripts {
                     }
                     return String(nextVal);
                 }
-                function runDomScrub() {
-                    domScrubScheduled = false;
-                    const doc = root.document;
-                    if (!doc) return;
-                    const nowMs = (typeof performance !== 'undefined' && typeof performance.now === 'function') ? performance.now() : Date.now();
-                    domScrubLastRunAt = nowMs;
-                    for (let i = 0; i < domScrubTasks.length; i++) {
-                        if (nowMs && ((typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now()) - nowMs) > 4.0) break;
-                        const t = domScrubTasks[i];
-                        try {
-                            const nodes = doc.querySelectorAll(t.selector);
-                            for (let n = 0; n < nodes.length; n++) {
-                                const el = nodes[n];
-                                if (t.isClass) {
-                                    for (let k = 0; k < t.tokens.length; k++) {
-                                        if (el.classList.contains(t.tokens[k])) el.classList.remove(t.tokens[k]);
-                                    }
-                                } else {
-                                    for (let k = 0; k < t.tokens.length; k++) {
-                                        if (el.hasAttribute(t.tokens[k])) el.removeAttribute(t.tokens[k]);
-                                    }
-                                }
-                            }
-                        } catch (_) {}
-                    }
-                    for (let i = 0; i < domSetAttrTasks.length; i++) {
-                        if (nowMs && ((typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now()) - nowMs) > 4.0) break;
-                        const t = domSetAttrTasks[i];
-                        try {
-                            const nodes = doc.querySelectorAll(t.selector);
-                            for (let n = 0; n < nodes.length; n++) {
-                                const el = nodes[n];
-                                const nextVal = resolveSetAttrValue(el, t.attr, t.val, t.trusted);
-                                if (nextVal !== null && el.getAttribute(t.attr) !== nextVal) {
-                                    el.setAttribute(t.attr, nextVal);
-                                }
-                            }
-                        } catch (_) {}
-                    }
-                }
-                function scheduleDomScrub() {
-                    if (domScrubScheduled) return;
-                    domScrubScheduled = true;
-                    const nowMs = (typeof performance !== 'undefined' && typeof performance.now === 'function') ? performance.now() : Date.now();
-                    const waitMs = Math.max(0, 50 - (nowMs - domScrubLastRunAt));
-                    const doc = root.document;
-                    const triggerFrame = function() {
-                        if ((!doc || !doc.hidden) && typeof root.requestAnimationFrame === 'function') root.requestAnimationFrame(runDomScrub);
-                        else if (typeof root.setTimeout === 'function') root.setTimeout(runDomScrub, 16);
-                        else runDomScrub();
-                    };
-                    if (waitMs > 16 && typeof root.setTimeout === 'function') {
-                        root.setTimeout(triggerFrame, waitMs);
+                function scrubElement(el, task) {
+                    if (task.attr) {
+                        const value = resolveSetAttrValue(el, task.attr, task.val, task.trusted);
+                        if (value !== null && el.getAttribute(task.attr) !== value) el.setAttribute(task.attr, value);
                     } else {
-                        triggerFrame();
+                        for (const token of task.tokens) {
+                            if (task.isClass) {
+                                if (el.classList.contains(token)) el.classList.remove(token);
+                            } else if (el.hasAttribute(token)) el.removeAttribute(token);
+                        }
                     }
                 }
                 function startDomScrubObserver() {
-                    if (domScrubObserverStarted || (!domScrubTasks.length && !domSetAttrTasks.length)) return;
-                    domScrubObserverStarted = true;
-                    runDomScrub();
+                    const tasks = domScrubTasks.concat(domSetAttrTasks);
                     const doc = root.document;
-                    if (!doc || typeof MutationObserver !== 'function') return;
-                    const attrSet = new Set();
-                    for (let i = 0; i < domScrubTasks.length; i++) {
-                        const t = domScrubTasks[i];
-                        if (t.isClass) attrSet.add('class');
-                        else for (let k = 0; k < t.tokens.length; k++) attrSet.add(t.tokens[k]);
+                    if (!doc || !tasks.length) return;
+                    // Only selectors determined entirely by the element can use node-local matching.
+                    // Combinators, pseudo-classes and escaped selectors retain document semantics.
+                    for (const task of tasks) {
+                        task.local = !/[\s:>+~\\|]/.test(task.selector);
                     }
-                    const obs = new MutationObserver(scheduleDomScrub);
-                    const obsOpts = attrSet.size > 0
-                        ? { childList: true, subtree: true, attributes: true, attributeFilter: Array.from(attrSet) }
-                        : { childList: true, subtree: true };
-                    obs.observe(doc, obsOpts);
+                    const hasContext = tasks.some(function(t) { return !t.local; });
+                    const changes = makeMutationBatch();
+                    let contextDirty = false, scheduled = false, lastScroll = -Infinity;
+                    function* matches(batch) {
+                        for (const task of tasks) {
+                            try {
+                                if (task.local) {
+                                    for (const el of batch.elements) {
+                                        yield el.matches(task.selector) ? [el, task] : null;
+                                    }
+                                }
+                                for (const tree of task.local ? batch.roots : [doc]) {
+                                    if (tree !== doc) {
+                                        yield tree.matches(task.selector) ? [tree, task] : null;
+                                        if (!tree.firstElementChild) continue;
+                                    }
+                                    const nodes = tree.querySelectorAll(task.selector);
+                                    for (const el of nodes) yield [el, task];
+                                    if (!nodes.length) yield null;
+                                }
+                            } catch (_) {}
+                        }
+                    }
+                    let cursor = null;
+                    function runSlice() {
+                        const deadline = performance.now() + 2;
+                        do {
+                            const item = cursor.next();
+                            if (item.done) { cursor = null; break; }
+                            if (!item.value) continue;
+                            const [el, task] = item.value;
+                            if (el.isConnected) {
+                                try { scrubElement(el, task); } catch (_) {}
+                            }
+                        } while (performance.now() < deadline);
+                        if (cursor || contextDirty || changes.pending()) schedule();
+                    }
+                    function flush() {
+                        scheduled = false;
+                        if (doc.hidden) return;
+                        if (performance.now() - lastScroll < 100) { schedule(); return; }
+                        if (!cursor) {
+                            if (!contextDirty && !changes.pending()) return;
+                            contextDirty = false;
+                            cursor = matches(changes.take());
+                        }
+                        runSlice();
+                    }
+                    function schedule() {
+                        if (scheduled || doc.hidden) return;
+                        scheduled = true;
+                        const delay = Math.max(cursor ? 0 : 50, 105 - (performance.now() - lastScroll));
+                        if (delay > 0) root.setTimeout(function() { root.requestAnimationFrame(flush); }, delay);
+                        else root.requestAnimationFrame(flush);
+                    }
+                    // Keep document-start protection synchronous. A large page resumes on a later frame.
+                    function initialScrub() {
+                        changes.take();
+                        contextDirty = false;
+                        cursor = matches({ roots: [doc], elements: [] });
+                        runSlice();
+                    }
+                    initialScrub();
+                    if (typeof MutationObserver !== 'function') return;
+                    const attrSet = new Set();
+                    for (const task of domScrubTasks) {
+                        if (task.isClass) attrSet.add('class');
+                        else for (const token of task.tokens) attrSet.add(token);
+                    }
+                    const obs = new MutationObserver(function(mutations) {
+                        for (const m of mutations) {
+                            if (m.type === 'attributes') changes.add(m.target, false);
+                            else for (const node of m.addedNodes) changes.add(node, true);
+                        }
+                        contextDirty = hasContext;
+                        if (contextDirty || changes.pending()) schedule();
+                    });
+                    const opts = { childList: true, subtree: true };
+                    if (attrSet.size) { opts.attributes = true; opts.attributeFilter = Array.from(attrSet); }
+                    obs.observe(doc, opts);
+                    root.addEventListener('scroll', function() { lastScroll = performance.now(); }, { passive: true, capture: true });
+                    doc.addEventListener('visibilitychange', function() {
+                        if (!doc.hidden && (cursor || contextDirty || changes.pending())) schedule();
+                    });
                     if (doc.readyState === 'loading') {
-                        root.addEventListener('DOMContentLoaded', runDomScrub, { once: true });
+                        root.addEventListener('DOMContentLoaded', initialScrub, { once: true });
                     }
                 }
             """# + "\n"
@@ -2549,10 +2578,8 @@ extension BrowserInjectedScripts {
                 const shadowHideRules = [];
                 const shadowCssRules = [];
                 const shadowRemoveRules = [];
-                const trackedShadowHosts = [];
-                const trackedShadowSet = typeof WeakSet === 'function' ? new WeakSet() : null;
-                const hasWeakRef = typeof WeakRef === 'function';
-                let shadowHookInstalled = false;
+                const trackedShadowRoots = new WeakSet();
+                const pendingShadowRoots = new Set();
                 let shadowRemoveScheduled = false;
                 function isSafeShadowSelector(sel) {
                     const s = String(sel || '').trim();
@@ -2642,63 +2669,39 @@ extension BrowserInjectedScripts {
                 }
                 function runShadowRemovals() {
                     shadowRemoveScheduled = false;
-                    if (!shadowRemoveRules.length) return;
-                    let writeIdx = 0;
-                    for (let i = 0; i < trackedShadowHosts.length; i++) {
-                        const entry = trackedShadowHosts[i];
-                        const sr = hasWeakRef ? entry.sr.deref() : entry.sr;
-                        const hostEl = hasWeakRef ? (entry.host ? entry.host.deref() : null) : entry.host;
-                        if (!sr || (hasWeakRef && entry.host && !hostEl)) {
-                            if (entry.obs) { try { entry.obs.disconnect(); } catch (_) {} entry.obs = null; }
-                            continue;
-                        }
-                        if (hostEl) {
-                            if (hostEl.isConnected) {
-                                entry.wasConnected = true;
-                            } else if (entry.wasConnected) {
-                                if (entry.obs) { try { entry.obs.disconnect(); } catch (_) {} entry.obs = null; }
-                                continue;
-                            }
-                        }
-                        trackedShadowHosts[writeIdx++] = entry;
-                        for (let rIdx = 0; rIdx < shadowRemoveRules.length; rIdx++) {
-                            const r = shadowRemoveRules[rIdx];
-                            if (r.base && hostEl && typeof hostEl.matches === 'function' && !hostEl.matches(r.base)) continue;
+                    const deadline = performance.now() + 2;
+                    for (const sr of pendingShadowRoots) {
+                        pendingShadowRoots.delete(sr);
+                        for (const rule of shadowRemoveRules) {
                             try {
-                                const nodes = sr.querySelectorAll(r.selector);
-                                for (let k = 0; k < nodes.length; k++) nodes[k].remove();
+                                if (rule.base && !sr.host.matches(rule.base)) continue;
+                                for (const el of sr.querySelectorAll(rule.selector)) el.remove();
                             } catch (_) {}
                         }
+                        if (performance.now() >= deadline) break;
                     }
-                    trackedShadowHosts.length = writeIdx;
+                    if (pendingShadowRoots.size) scheduleShadowRemovals();
                 }
                 function scheduleShadowRemovals() {
-                    if (shadowRemoveScheduled || !shadowRemoveRules.length) return;
+                    if (shadowRemoveScheduled) return;
                     shadowRemoveScheduled = true;
-                    if (typeof root.requestAnimationFrame === 'function') root.requestAnimationFrame(runShadowRemovals);
-                    else if (typeof root.setTimeout === 'function') root.setTimeout(runShadowRemovals, 16);
-                    else runShadowRemovals();
+                    root.requestAnimationFrame(runShadowRemovals);
                 }
                 function registerShadowRoot(hostEl, sr) {
-                    if (!sr) return;
-                    if (!trackedShadowSet || !trackedShadowSet.has(sr)) {
-                        if (trackedShadowSet) trackedShadowSet.add(sr);
-                        let sObs = null;
-                        if (shadowRemoveRules.length && typeof MutationObserver === 'function') {
-                            try {
-                                sObs = new MutationObserver(scheduleShadowRemovals);
-                                sObs.observe(sr, { childList: true, subtree: true });
-                            } catch (_) { sObs = null; }
-                        }
-                        trackedShadowHosts.push({
-                            host: hasWeakRef && hostEl ? new WeakRef(hostEl) : hostEl,
-                            sr: hasWeakRef ? new WeakRef(sr) : sr,
-                            obs: sObs,
-                            wasConnected: Boolean(hostEl && hostEl.isConnected)
-                        });
-                    }
+                    if (!sr || trackedShadowRoots.has(sr)) return;
+                    trackedShadowRoots.add(sr);
                     applyShadowStyles(hostEl, sr);
-                    if (shadowRemoveRules.length) scheduleShadowRemovals();
+                    if (!shadowRemoveRules.length) return;
+                    // A change in one component must not rescan every other card on the page.
+                    if (typeof MutationObserver === 'function') {
+                        const observer = new MutationObserver(function() {
+                            pendingShadowRoots.add(sr);
+                            scheduleShadowRemovals();
+                        });
+                        observer.observe(sr, { childList: true, subtree: true });
+                    }
+                    pendingShadowRoots.add(sr);
+                    scheduleShadowRemovals();
                 }
                 function scanExistingShadows() {
                     const doc = root.document;
@@ -2709,8 +2712,7 @@ extension BrowserInjectedScripts {
                     }
                 }
                 function ensureShadowHookInstalled() {
-                    if (shadowHookInstalled) return;
-                    shadowHookInstalled = true;
+                    if (!shadowHideRules.length && !shadowCssRules.length && !shadowRemoveRules.length) return;
                     const elProto = root.Element && root.Element.prototype;
                     if (elProto && typeof elProto.attachShadow === 'function') {
                         const origAttach = elProto.attachShadow;
@@ -2732,7 +2734,6 @@ extension BrowserInjectedScripts {
                                 const sel = String(args[0] || '').trim();
                                 if (!sel || !isSafeShadowSelector(sel)) break;
                                 shadowHideRules.push({ selector: sel, base: args.length > 1 ? String(args[1] || '').trim() : '' });
-                                ensureShadowHookInstalled();
                                 break;
                             }
                 """# + "\n"
@@ -2743,7 +2744,6 @@ extension BrowserInjectedScripts {
                                 const cssRule = String(args[0] || '').trim();
                                 if (!cssRule || !isSafeShadowCSS(cssRule)) break;
                                 shadowCssRules.push({ css: cssRule, base: args.length > 1 ? String(args[1] || '').trim() : '' });
-                                ensureShadowHookInstalled();
                                 break;
                             }
                 """# + "\n"
@@ -2754,7 +2754,6 @@ extension BrowserInjectedScripts {
                                 const sel = String(args[0] || '').trim();
                                 if (!sel) break;
                                 shadowRemoveRules.push({ selector: sel, base: args.length > 1 ? String(args[1] || '').trim() : '' });
-                                ensureShadowHookInstalled();
                                 break;
                             }
                 """# + "\n"
@@ -3708,6 +3707,7 @@ extension BrowserInjectedScripts {
                         }
                     } catch (_) {}
                 }
+        \#(needsShadowDOMHelpers ? "ensureShadowHookInstalled();" : "")
         \#(needsDomAttrClass ? "startDomScrubObserver();" : "")
             } catch (_) {}
         })();

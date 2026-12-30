@@ -9,6 +9,8 @@ final class NativeWebKitHostController: UIViewController {
     private var contentOffsetObservation: NSKeyValueObservation?
     private var scrollState = BrowserChromeScrollState()
     private var isUpdatingModelInternally = false
+    private var pendingProgress: (value: CGFloat, animated: Bool)?
+    private var progressUpdateQueued = false
     private var lastAppliedMaxViewportTop: CGFloat = -1
     private var lastAppliedTopInset: CGFloat = -1
     private var lastAppliedBottomInset: CGFloat = -1
@@ -17,6 +19,7 @@ final class NativeWebKitHostController: UIViewController {
     weak var collapseModel: BrowserChromeCollapseModel? {
         didSet {
             if oldValue !== collapseModel {
+                pendingProgress = nil
                 bindExternalCollapseCallback()
             }
         }
@@ -24,6 +27,7 @@ final class NativeWebKitHostController: UIViewController {
     var allowScrollCollapse: Bool = true {
         didSet {
             if oldValue != allowScrollCollapse {
+                pendingProgress = nil
                 syncWebViewInsets()
             }
         }
@@ -127,6 +131,7 @@ final class NativeWebKitHostController: UIViewController {
     }
 
     private func applyExternalProgress(_ target: CGFloat) {
+        pendingProgress = nil
         let clamped = allowScrollCollapse ? min(1, max(0, target)) : 0
         let currentOffsetY = hostedWebView?.scrollView.contentOffset.y ?? 0
         scrollState.syncExternal(progress: clamped, contentOffsetY: currentOffsetY)
@@ -140,7 +145,7 @@ final class NativeWebKitHostController: UIViewController {
     }
 
     func syncExternalCollapseState() {
-        guard !isUpdatingModelInternally, let model = collapseModel else { return }
+        guard !isUpdatingModelInternally, pendingProgress == nil, let model = collapseModel else { return }
         let target = allowScrollCollapse ? model.progress : 0
         guard abs(scrollState.progress - target) > 0.005 else { return }
         let currentOffsetY = hostedWebView?.scrollView.contentOffset.y ?? 0
@@ -149,6 +154,7 @@ final class NativeWebKitHostController: UIViewController {
     }
 
     func detachScrollObservers() {
+        pendingProgress = nil
         contentOffsetObservation?.invalidate()
         contentOffsetObservation = nil
         hostedWebView?.scrollView.panGestureRecognizer.removeTarget(self, action: #selector(handleScrollPanGesture(_:)))
@@ -262,12 +268,20 @@ final class NativeWebKitHostController: UIViewController {
 
     private func emitProgress(_ nextProgress: CGFloat, animated: Bool) {
         guard let model = collapseModel else { return }
-        guard abs(model.progress - nextProgress) > 0.001 else { return }
-        DispatchQueue.main.async { [weak self, weak model] in
-            guard let self, let model else { return }
+        // KVO can deliver several offsets per run-loop turn, including a reversal.
+        // Insets track the finger immediately. SwiftUI only needs the latest value.
+        guard pendingProgress != nil || abs(model.progress - nextProgress) > 0.001 else { return }
+        pendingProgress = (nextProgress, animated)
+        guard !progressUpdateQueued else { return }
+        progressUpdateQueued = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.progressUpdateQueued = false
+            guard let update = self.pendingProgress, let model = self.collapseModel else { return }
+            self.pendingProgress = nil
             self.isUpdatingModelInternally = true
             defer { self.isUpdatingModelInternally = false }
-            model.updateFromScroll(nextProgress, animated: animated)
+            model.updateFromScroll(update.value, animated: update.animated)
         }
     }
 }

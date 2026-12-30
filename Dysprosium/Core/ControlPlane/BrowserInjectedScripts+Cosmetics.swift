@@ -675,133 +675,118 @@ extension BrowserInjectedScripts {
                     if (!statsTimer) statsTimer = setTimeout(flushTelemetry, 500);
                 }
 
-                const dirtyRoots = new Set();
-                let dirtyOverflowed = false;
+            \#(mutationBatchJS)
+                const changes = makeMutationBatch();
                 let genericSettled = false;
-                let lastFullDocScanAt = 0;
-                let lastScrollAt = 0;
+                let lastScrollAt = -Infinity;
                 let scanTimer = null;
                 let scanScheduled = false;
+                let cursor = null;
+                let draining = false;
                 let listenersTornDown = false;
                 let obs = null;
                 let settleTimer = null;
                 let ceilingTimer = null;
                 let clickDeadlineTimer = null;
-                const startPerfAt = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
-
-                const scrollHandler = function() {
-                    lastScrollAt = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
-                };
+                const startPerfAt = performance.now();
+                const scrollHandler = function() { lastScrollAt = performance.now(); };
                 const visHandler = function() {
-                    if (!document.hidden && (dirtyRoots.size || dirtyOverflowed)) scheduleScan(false);
+                    if (!document.hidden && (cursor || changes.pending())) scheduleScan();
                 };
 
                 function teardownProceduralListeners(flushRemaining) {
                     if (listenersTornDown) return;
-                    listenersTornDown = true;
+                    if (obs) { obs.disconnect(); obs = null; }
                     if (settleTimer) { clearTimeout(settleTimer); settleTimer = null; }
                     if (ceilingTimer) { clearTimeout(ceilingTimer); ceilingTimer = null; }
                     if (clickDeadlineTimer) { clearTimeout(clickDeadlineTimer); clickDeadlineTimer = null; }
-                    if (scanTimer) { clearTimeout(scanTimer); scanTimer = null; }
-                    scanScheduled = false;
-                    if (flushRemaining && !document.hidden && (dirtyRoots.size || dirtyOverflowed)) {
-                        const roots = (dirtyOverflowed || dirtyRoots.size > 64 || dirtyRoots.has(document)) ? [document] : Array.from(dirtyRoots);
-                        dirtyRoots.clear();
-                        dirtyOverflowed = false;
-                        if (roots.length) runTick(roots);
-                    } else {
-                        dirtyRoots.clear();
-                        dirtyOverflowed = false;
+                    if (flushRemaining && !document.hidden && (cursor || changes.pending())) {
+                        // Let the current scan finish in slices, including the scroll quiet period.
+                        draining = true;
+                        scheduleScan();
+                        return;
                     }
-                    if (obs) { try { obs.disconnect(); } catch (_) {} obs = null; }
+                    listenersTornDown = true;
+                    cursor = null;
+                    if (scanTimer) clearTimeout(scanTimer);
                     window.removeEventListener('scroll', scrollHandler, { capture: true });
                     document.removeEventListener('visibilitychange', visHandler);
                 }
 
-                function runTick(roots) {
-                    const t0 = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
-                    const styleCache = new Map();
-                    const phase1Matched = []; // { rule, el, cssChecks[] }
-                    const pendingWrites = [];
-
-                    for (let rIdx = 0; rIdx < activeProc.length; rIdx++) {
-                        if (((typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now()) - t0 > 4.0) break;
-                        const rule = activeProc[rIdx];
-                        if (genericSettled && rule.isGeneric) continue;
-                        for (let rtIdx = 0; rtIdx < roots.length; rtIdx++) {
-                            const rootNode = roots[rtIdx];
-                            if (!rootNode || typeof rootNode.querySelectorAll !== 'function') continue;
-                            const nodes = [];
-                            if (rootNode.nodeType === 1 && typeof rootNode.matches === 'function') {
-                                try {
-                                    if (rootNode.matches(rule.base)) nodes.push(rootNode);
-                                } catch (_) { continue; }
-                            }
+                // Resume at the next candidate across frames. A large first rule must not
+                // discard subsequent rules or the tail of a long feed.
+                function* candidates(roots, skipGeneric) {
+                    for (const rule of activeProc) {
+                        if (skipGeneric && rule.isGeneric) continue;
+                        for (const tree of roots) {
+                            if (!tree.isConnected && tree !== document) continue;
                             try {
-                                const descendants = rootNode.querySelectorAll(rule.base);
-                                for (let dIdx = 0; dIdx < descendants.length && nodes.length < 500; dIdx++) {
-                                    nodes.push(descendants[dIdx]);
+                                if (tree !== document) {
+                                    yield tree.matches(rule.base) ? { rule: rule, node: tree } : null;
+                                    if (!tree.firstElementChild) continue;
                                 }
-                            } catch (_) {
-                                if (!nodes.length) continue;
-                            }
-                            for (let nIdx = 0; nIdx < nodes.length && nIdx < 500; nIdx++) {
-                                if (((typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now()) - t0 > 4.0) break;
-                                let targets = [{ el: nodes[nIdx], checks: [] }];
-                                for (let sIdx = 0; sIdx < rule.steps.length && targets.length; sIdx++) {
-                                    const stOp = rule.steps[sIdx][0], stArg = rule.steps[sIdx][1];
-                                    if (stOp === 'childChain') {
-                                        const nextT = [];
-                                        for (let k = 0; k < targets.length; k++) {
-                                            const parentItem = targets[k];
-                                            try {
-                                                const ch = parentItem.el.querySelectorAll(':scope ' + stArg);
-                                                for (let j = 0; j < ch.length; j++) {
-                                                    nextT.push({ el: ch[j], checks: parentItem.checks.slice() });
-                                                }
-                                            } catch (_) {}
-                                        }
-                                        targets = nextT;
-                                    } else if (stOp === 'matchesCSS' || stOp === 'matchesCSSBefore' || stOp === 'matchesCSSAfter') {
-                                        for (let k = 0; k < targets.length; k++) {
-                                            const item = targets[k];
-                                            item.checks.push([item.el, stOp, stArg]);
-                                        }
-                                    } else {
-                                        const nextT = [];
-                                        for (let k = 0; k < targets.length; k++) {
-                                            const item = targets[k];
-                                            const res = evalNonLayoutStep(item.el, stOp, stArg, styleCache);
-                                            if (res) nextT.push({ el: res, checks: item.checks });
-                                        }
-                                        targets = nextT;
+                                const nodes = tree.querySelectorAll(rule.base);
+                                for (const node of nodes) yield { rule: rule, node: node };
+                            } catch (_) {}
+                            // Empty selector queries still consume time.
+                            yield null;
+                        }
+                    }
+                }
+
+                function collectMatches(rule, node, styleCache, pendingWrites) {
+                    if (!node.isConnected) return;
+                    let targets = [{ el: node, checks: [] }];
+                    for (let sIdx = 0; sIdx < rule.steps.length && targets.length; sIdx++) {
+                        const stOp = rule.steps[sIdx][0], stArg = rule.steps[sIdx][1];
+                        if (stOp === 'childChain') {
+                            const nextT = [];
+                            for (let k = 0; k < targets.length; k++) {
+                                const parentItem = targets[k];
+                                try {
+                                    const ch = parentItem.el.querySelectorAll(':scope ' + stArg);
+                                    for (let j = 0; j < ch.length; j++) {
+                                        nextT.push({ el: ch[j], checks: parentItem.checks.slice() });
                                     }
-                                }
-                                for (let k = 0; k < targets.length; k++) {
-                                    const item = targets[k];
-                                    if (rule.applied.has(item.el)) continue;
-                                    if (item.checks.length) phase1Matched.push({ rule: rule, el: item.el, cssChecks: item.checks });
-                                    else pendingWrites.push({ rule: rule, el: item.el });
-                                }
+                                } catch (_) {}
                             }
+                            targets = nextT;
+                        } else if (stOp === 'matchesCSS' || stOp === 'matchesCSSBefore' || stOp === 'matchesCSSAfter') {
+                            for (let k = 0; k < targets.length; k++) {
+                                const item = targets[k];
+                                item.checks.push([item.el, stOp, stArg]);
+                            }
+                        } else {
+                            const nextT = [];
+                            for (let k = 0; k < targets.length; k++) {
+                                const item = targets[k];
+                                const res = evalNonLayoutStep(item.el, stOp, stArg, styleCache);
+                                if (res) nextT.push({ el: res, checks: item.checks });
+                            }
+                            targets = nextT;
                         }
                     }
-
-                    // Phase 2: Single batched getComputedStyle pass ONLY for surviving :matches-css* candidates
-                    if (phase1Matched.length) {
-                        for (let i = 0; i < phase1Matched.length; i++) {
-                            if (((typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now()) - t0 > 4.0) break;
-                            const item = phase1Matched[i];
-                            let ok = true;
-                            for (let k = 0; k < item.cssChecks.length; k++) {
-                                const c = item.cssChecks[k];
-                                if (!evalCSSPredicate(c[0], c[1], c[2], styleCache)) { ok = false; break; }
-                            }
-                            if (ok) pendingWrites.push({ rule: item.rule, el: item.el });
+                    for (const item of targets) {
+                        if (rule.applied.has(item.el)) continue;
+                        let ok = true;
+                        for (const c of item.checks) {
+                            if (!evalCSSPredicate(c[0], c[1], c[2], styleCache)) { ok = false; break; }
                         }
+                        if (ok) pendingWrites.push({ rule: rule, el: item.el });
                     }
+                }
 
-                    // Phase 3: Single batched DOM write pass
+                function runSlice() {
+                    const deadline = performance.now() + 2;
+                    const styleCache = new Map();
+                    const pendingWrites = [];
+                    do {
+                        const next = cursor.next();
+                        if (next.done) { cursor = null; break; }
+                        if (next.value) collectMatches(next.value.rule, next.value.node, styleCache, pendingWrites);
+                    } while (pendingWrites.length < 64 && performance.now() < deadline);
+
+                    // Finish all reads in this slice before mutating layout.
                     let newlyHidden = 0;
                     for (let i = 0; i < pendingWrites.length; i++) {
                         const w = pendingWrites[i];
@@ -840,6 +825,9 @@ extension BrowserInjectedScripts {
                     }
                     if (newlyHidden > 0) queueHiddenTelemetry(newlyHidden);
 
+                }
+
+                function runClickSteps() {
                     // Execute active trusted-click-element steps (10s cap)
                     if (activeClick.length) {
                         const wallNow = Date.now();
@@ -872,80 +860,62 @@ extension BrowserInjectedScripts {
                     }
                 }
 
-                function scheduleScan(fullScan) {
-                    if (listenersTornDown) return;
-                    if (fullScan) dirtyRoots.add(document);
-                    if (scanScheduled || document.hidden) return;
+                function scheduleScan() {
+                    if (listenersTornDown || scanScheduled || document.hidden) return;
                     scanScheduled = true;
-                    const nowMs = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
-                    const scrollAge = nowMs - lastScrollAt;
-                    if (scrollAge < 120) {
-                        scanTimer = setTimeout(function() { scanScheduled = false; scheduleScan(false); }, 125 - scrollAge);
-                        return;
-                    }
-                    const minDelay = (nowMs - startPerfAt) < 3000 ? 50 : 200;
+                    const now = performance.now();
+                    const cadence = cursor ? 0 : (now - startPerfAt < 3000 ? 50 : 200);
+                    const wait = Math.max(cadence, 125 - (now - lastScrollAt));
                     const exec = function() {
                         scanScheduled = false;
                         if (listenersTornDown || document.hidden) return;
-                        const execNow = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
-                        if ((execNow - lastScrollAt) < 120) {
-                            scheduleScan(false);
-                            return;
-                        }
-                        let roots;
-                        if (dirtyRoots.has(document)) {
-                            roots = [document];
-                            lastFullDocScanAt = execNow;
-                        } else if (dirtyOverflowed && ((execNow - startPerfAt) < 3000 || (execNow - lastFullDocScanAt) >= 1500)) {
-                            roots = [document];
-                            lastFullDocScanAt = execNow;
-                        } else {
-                            roots = [];
-                            dirtyRoots.forEach(function(n) {
-                                if (n && n.isConnected !== false && roots.length < 64) roots.push(n);
-                            });
-                        }
-                        dirtyRoots.clear();
-                        dirtyOverflowed = false;
-                        if (roots.length) runTick(roots);
+                        if (performance.now() - lastScrollAt < 120) { scheduleScan(); return; }
+                        const newBatch = !cursor;
+                        if (newBatch) cursor = candidates(changes.take().roots, genericSettled);
+                        runSlice();
+                        if (newBatch) runClickSteps();
+                        if (cursor || changes.pending()) scheduleScan();
+                        else if (draining) teardownProceduralListeners(false);
                     };
-                    scanTimer = setTimeout(function() {
-                        if (typeof requestAnimationFrame === 'function') requestAnimationFrame(exec);
-                        else exec();
-                    }, minDelay);
+                    if (wait > 0) {
+                        scanTimer = setTimeout(function() { requestAnimationFrame(exec); }, wait);
+                    } else {
+                        requestAnimationFrame(exec);
+                    }
                 }
 
                 window.addEventListener('scroll', scrollHandler, { passive: true, capture: true });
                 document.addEventListener('visibilitychange', visHandler);
                 window.addEventListener('pagehide', flushTelemetry);
 
-                // Initial immediate scan at document_end + delayed click wakeups
-                lastFullDocScanAt = startPerfAt;
-                runTick([document]);
-                for (let i = 0; i < activeClick.length; i++) {
-                    const waitMs = activeClick[i].nextAt - Date.now();
-                    if (waitMs > 0) setTimeout(function() { if (!listenersTornDown) runTick([document]); }, Math.min(5050, waitMs + 16));
+                cursor = candidates([document], false);
+                runSlice();
+                if (cursor) scheduleScan();
+                runClickSteps();
+                for (const click of activeClick) {
+                    const waitMs = click.nextAt - Date.now();
+                    if (waitMs > 0) setTimeout(function() {
+                        if (!listenersTornDown) runClickSteps();
+                    }, Math.min(5050, waitMs + 16));
                 }
 
                 if (typeof MutationObserver === 'function' && !listenersTornDown) {
-                    obs = new MutationObserver(function(muts) {
-                        if (listenersTornDown) return;
-                        for (let i = 0; i < muts.length; i++) {
-                            const added = muts[i].addedNodes;
-                            if (added && added.length) {
-                                for (let a = 0; a < added.length; a++) {
-                                    const node = added[a];
-                                    if (node && node.nodeType === 1 && !hiddenMemo.has(node)) {
-                                        if (dirtyRoots.size < 64) dirtyRoots.add(node);
-                                        else dirtyOverflowed = true;
-                                    }
-                                }
-                            } else if (muts[i].target && muts[i].target.nodeType === 1 && !hiddenMemo.has(muts[i].target)) {
-                                if (dirtyRoots.size < 64) dirtyRoots.add(muts[i].target);
-                                else dirtyOverflowed = true;
+                    obs = new MutationObserver(function(mutations) {
+                        for (const m of mutations) {
+                            let elementAdded = false;
+                            for (const node of m.addedNodes) {
+                                if (node.nodeType !== 1 || hiddenMemo.has(node)) continue;
+                                changes.add(node, true);
+                                elementAdded = true;
+                            }
+                            // A virtualized card can replace only its text, leaving the element intact.
+                            // Do not expand a removal made by this script into a scan of its entire feed.
+                            if (!elementAdded && !hiddenMemo.has(m.target) &&
+                                (m.addedNodes.length || Array.from(m.removedNodes).some(function(n) { return !hiddenMemo.has(n); }))) {
+                                changes.add(m.target, true);
                             }
                         }
-                        if (dirtyRoots.size || dirtyOverflowed) scheduleScan(false);
+                        if (changes.pending()) scheduleScan();
                     });
                     obs.observe(document, { childList: true, subtree: true });
                 }

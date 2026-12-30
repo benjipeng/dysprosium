@@ -1247,7 +1247,15 @@ public final class DarkReaderEngine: @unchecked Sendable {
                 const SVG_CACHE_MAX = 128;
                 const svgDecisionCache = new Map();
                 let refineTimer = null;
-                let refineSecondTimer = null;
+                let lastRefineScroll = -Infinity;
+                let refineGeneration = 0;
+                function markRefineScroll() { lastRefineScroll = performance.now(); }
+                function cancelRefine() {
+                    refineGeneration++;
+                    if (refineTimer !== null) clearTimeout(refineTimer);
+                    refineTimer = null;
+                    window.removeEventListener('scroll', markRefineScroll, true);
+                }
                 let refineScheduledAtComplete = false;
                 let refineRanAtComplete = false;
 
@@ -1374,8 +1382,7 @@ public final class DarkReaderEngine: @unchecked Sendable {
                 }
 
                 window.__dysprosiumCleanupDarkSurface = function() {
-                    if (refineTimer) { clearTimeout(refineTimer); refineTimer = null; }
-                    if (refineSecondTimer) { clearTimeout(refineSecondTimer); refineSecondTimer = null; }
+                    cancelRefine();
                     refineScheduledAtComplete = false;
                     refineRanAtComplete = false;
                     window.__dysprosiumRefineCompleteDone = false;
@@ -1395,7 +1402,7 @@ public final class DarkReaderEngine: @unchecked Sendable {
                     } catch (_) {}
                 };
 
-                function dyRunRefinePass(theme) {
+                function* dyRefineSteps(theme, generation) {
                     if (!theme || theme.mode !== 1) return;
                     if (!window.DarkReader || !window.DarkReader.isEnabled()) return;
                     if (!document.body) return;
@@ -1407,7 +1414,7 @@ public final class DarkReaderEngine: @unchecked Sendable {
                     const baseLum = (0.2126 * baseRGB[0] + 0.7152 * baseRGB[1] + 0.0722 * baseRGB[2]) / 255;
                     const skipTags = { IMG:1, VIDEO:1, CANVAS:1, SVG:1, PATH:1, SCRIPT:1, STYLE:1, NOSCRIPT:1, LINK:1, META:1, IFRAME:1, CODE:1, PRE:1 };
 
-                    // READ PHASE: collect all computed styles & geometry before any DOM mutation (zero forced sync layouts).
+                    // Yield between groups of reads. A style read can force layout on a changing page.
                     const gradWrites = [];
                     const gradBgDarkened = new Set();
                     const bgLumCache = new Map();
@@ -1417,10 +1424,11 @@ public final class DarkReaderEngine: @unchecked Sendable {
 
                     // Pass 1 (READ): Leaked bright CSS gradients (e.g. Tailwind v4 var() + linear-gradient(..., #fff))
                     try {
-                        const all = document.body.getElementsByTagName('*');
-                        const limit = Math.min(all.length, 1400);
-                        for (let i = 0; i < limit; i++) {
+                        const all = Array.prototype.slice.call(document.body.getElementsByTagName('*'), 0, 1400);
+                        for (let i = 0; i < all.length; i++) {
+                            if (i && i % 24 === 0) yield;
                             const el = all[i];
+                            if (!el.isConnected) continue;
                             if (skipTags[el.tagName] || el.hasAttribute('data-dy-grad')) continue;
                             const cs = getComputedStyle(el);
                             const bgImg = cs.backgroundImage;
@@ -1464,7 +1472,9 @@ public final class DarkReaderEngine: @unchecked Sendable {
                         const imgs = document.querySelectorAll('img[src]');
                         let checked = 0;
                         for (let i = 0; i < imgs.length && checked < 32; i++) {
+                            if (i % 24 === 0) yield;
                             const img = imgs[i];
+                            if (!img.isConnected) continue;
                             if (img.hasAttribute('data-dy-dark-svg')) continue;
                             const src = img.currentSrc || img.src || '';
                             if (!src) continue;
@@ -1513,6 +1523,7 @@ public final class DarkReaderEngine: @unchecked Sendable {
                         const btns = document.querySelectorAll('header button, nav button, header [role="button"], nav [role="button"]');
                         const maxBtns = Math.min(btns.length, 30);
                         for (let i = 0; i < maxBtns; i++) {
+                            if (i % 4 === 0) yield;
                             const btn = btns[i];
                             if ((btn.textContent || '').trim().length > 0) continue;
                             const br = btn.getBoundingClientRect();
@@ -1520,6 +1531,7 @@ public final class DarkReaderEngine: @unchecked Sendable {
                             if (dyEffectiveBgLightness(btn, gradBgDarkened, baseLum, bgLumCache) >= 0.30) continue;
                             const spans = btn.querySelectorAll('span, div');
                             for (let j = 0; j < spans.length; j++) {
+                                if (j && j % 16 === 0) yield;
                                 const bar = spans[j];
                                 if (bar.hasAttribute('data-dy-dark-bar')) continue;
                                 if ((bar.textContent || '').trim().length > 0) continue;
@@ -1537,11 +1549,15 @@ public final class DarkReaderEngine: @unchecked Sendable {
                         }
                     } catch (_) {}
 
-                    // WRITE PHASE: batch all DOM/style mutations after reads complete.
+                    // A preset change, navigation or user override can invalidate a suspended pass.
+                    yield;
+                    if (generation !== refineGeneration || !window.DarkReader || !window.DarkReader.isEnabled()) return;
                     try {
                         dyEnsureRefineStyle(textInk);
                         for (let i = 0; i < gradWrites.length; i++) {
+                            if (i && i % 32 === 0) yield;
                             const w = gradWrites[i];
+                            if (!w.el.isConnected) continue;
                             w.el.style.setProperty('--dy-grad-img', w.remapped);
                             w.el.setAttribute('data-dy-grad', '1');
                             if (w.setBg) {
@@ -1563,7 +1579,9 @@ public final class DarkReaderEngine: @unchecked Sendable {
                                 }).then(function(txt) {
                                     const shouldInvert = dyAnalyzeSVGText(txt);
                                     dyCacheSvgDecision(targetKey, shouldInvert);
-                                    if (shouldInvert && window.DarkReader && window.DarkReader.isEnabled() && window.__dysprosiumDarkTheme && window.__dysprosiumDarkTheme.mode === 1) {
+                                    if (shouldInvert && generation === refineGeneration && targetImg.isConnected &&
+                                        (targetImg.currentSrc || targetImg.src) === targetSrc &&
+                                        window.DarkReader && window.DarkReader.isEnabled() && window.__dysprosiumDarkTheme && window.__dysprosiumDarkTheme.mode === 1) {
                                         targetImg.setAttribute('data-dy-dark-svg', '1');
                                     }
                                 }).catch(function() {});
@@ -1580,17 +1598,41 @@ public final class DarkReaderEngine: @unchecked Sendable {
                 window.__dysprosiumScheduleDarkRefine = function(theme, fromLoadEvent) {
                     if (!theme || theme.mode !== 1) return;
                     if (fromLoadEvent && (refineRanAtComplete || refineScheduledAtComplete)) return;
-                    if (refineTimer) clearTimeout(refineTimer);
-                    if (refineSecondTimer) clearTimeout(refineSecondTimer);
-                    if (document.readyState === 'complete') {
-                        refineScheduledAtComplete = true;
+                    cancelRefine();
+                    if (document.readyState === 'complete') refineScheduledAtComplete = true;
+                    const generation = refineGeneration;
+                    let secondAt = performance.now() + 420;
+                    let steps = null;
+                    window.addEventListener('scroll', markRefineScroll, { passive: true, capture: true });
+                    function resume() {
+                        if (generation !== refineGeneration) return;
+                        const now = performance.now();
+                        const quietIn = 120 - (now - lastRefineScroll);
+                        if (quietIn > 0) {
+                            refineTimer = setTimeout(resume, quietIn + 5);
+                            return;
+                        }
+                        if (!steps) {
+                            // A scroll may have delayed the first run past both requested passes.
+                            if (now >= secondAt) secondAt = 0;
+                            steps = dyRefineSteps(theme, generation);
+                        }
+                        do {
+                            if (steps.next().done) {
+                                steps = null;
+                                if (secondAt) {
+                                    refineTimer = setTimeout(resume, Math.max(16, secondAt - performance.now()));
+                                    secondAt = 0;
+                                } else {
+                                    refineTimer = null;
+                                    window.removeEventListener('scroll', markRefineScroll, true);
+                                }
+                                return;
+                            }
+                        } while (performance.now() - now < 2);
+                        refineTimer = setTimeout(resume, 16);
                     }
-                    refineTimer = setTimeout(function() {
-                        dyRunRefinePass(theme);
-                    }, 30);
-                    refineSecondTimer = setTimeout(function() {
-                        dyRunRefinePass(theme);
-                    }, 420);
+                    refineTimer = setTimeout(resume, 30);
                 };
             }
     """
